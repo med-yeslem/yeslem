@@ -130,6 +130,7 @@ fun SubscriptionAndBankilySheet(
     onRedeemCode: (String) -> Unit,
     onApplyReferralCode: (String) -> Unit,
     onSignInRequested: () -> Unit,
+    onAppleSignInRequested: (() -> Unit)? = null,
     onClearBankilyResult: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -344,6 +345,17 @@ fun SubscriptionAndBankilySheet(
                             modifier = Modifier.fillMaxWidth().height(46.dp)
                         ) {
                             Text(strings.signInWithGoogle, fontWeight = FontWeight.Bold)
+                        }
+                        if (onAppleSignInRequested != null) {
+                            OutlinedButton(
+                                onClick = onAppleSignInRequested,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(46.dp)
+                                    .testTag("subscription_apple_sign_in_button")
+                            ) {
+                                Text(strings.signInWithApple, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }

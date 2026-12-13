@@ -39,26 +39,33 @@ class SupabaseBusinessClient(
     suspend fun invokeClientApi(
         action: String,
         payload: JSONObject = JSONObject(),
-        requireUserToken: Boolean = true
-    ): Result<JSONObject> = invokeFunction("beyond-client-api", action, payload, requireUserToken)
+        requireUserToken: Boolean = true,
+        attachOptionalUserToken: Boolean = false
+    ): Result<JSONObject> = invokeFunction("beyond-client-api", action, payload, requireUserToken, attachOptionalUserToken)
 
     suspend fun invokeAdminApi(
         action: String,
         payload: JSONObject = JSONObject()
     ): Result<JSONObject> = invokeFunction("beyond-admin-api", action, payload, requireUserToken = true)
 
+    suspend fun invokeAiApi(
+        action: String,
+        payload: JSONObject = JSONObject()
+    ): Result<JSONObject> = invokeFunction("beyond-ai-api", action, payload, requireUserToken = true)
+
     private suspend fun invokeFunction(
         functionName: String,
         action: String,
         payload: JSONObject,
-        requireUserToken: Boolean
+        requireUserToken: Boolean,
+        attachOptionalUserToken: Boolean = false
     ): Result<JSONObject> = withContext(Dispatchers.IO) {
         val cfg = credentialVault.getSupabaseConfig()
         if (!cfg.isConfigured) {
             return@withContext Result.failure(IllegalStateException("Backend service is not configured."))
         }
 
-        val token = if (requireUserToken) resolveUserIdToken() else null
+        val token = if (requireUserToken || attachOptionalUserToken) resolveUserIdToken() else null
         if (requireUserToken && token.isNullOrBlank()) {
             return@withContext Result.failure(IllegalStateException("Please sign in with Google first."))
         }
@@ -450,6 +457,49 @@ class SupabaseBusinessClient(
             }
         }
 
+        fun parseWebsiteIntegrationConfig(
+            o: JSONObject?,
+            nativeLiveFallback: Boolean = true
+        ): WebsiteIntegrationConfig {
+            if (o == null) {
+                return WebsiteIntegrationConfig(nativeLiveTvEnabled = nativeLiveFallback)
+            }
+            return WebsiteIntegrationConfig(
+                enabled = o.optBoolean("enabled", false),
+                nativeLiveTvEnabled = if (o.has("native_live_tv_enabled")) {
+                    o.optBoolean("native_live_tv_enabled", nativeLiveFallback)
+                } else {
+                    nativeLiveFallback
+                },
+                websiteUrl = o.optString("website_url").takeIf { it != "null" }.orEmpty().trim(),
+                displayName = o.optString("display_name").takeIf { it != "null" }.orEmpty().trim(),
+                logoUrl = o.optString("logo_url").takeIf { it != "null" }.orEmpty().trim(),
+                fgCode = o.optString("fg_code").takeIf { it != "null" }.orEmpty().trim(),
+                shareFgCodeWithUsers = o.optBoolean("share_fg_code_with_users", true),
+                allowUserFgCode = o.optBoolean("allow_user_fg_code", false),
+                adBlockEnabled = o.optBoolean("ad_block_enabled", true),
+                popupBlockEnabled = o.optBoolean("popup_block_enabled", true),
+                hasSharedFgCode = o.optBoolean("has_shared_fg_code", false),
+                updatedAt = o.optString("updated_at").takeIf { it != "null" }.orEmpty()
+            )
+        }
+
+        fun serializeWebsiteIntegrationConfig(cfg: WebsiteIntegrationConfig): JSONObject {
+            return JSONObject().apply {
+                put("enabled", cfg.enabled)
+                put("native_live_tv_enabled", cfg.nativeLiveTvEnabled)
+                put("website_url", cfg.websiteUrl.trim())
+                put("display_name", cfg.displayName.trim())
+                put("logo_url", cfg.logoUrl.trim())
+                put("fg_code", cfg.fgCode.trim())
+                put("share_fg_code_with_users", cfg.shareFgCodeWithUsers)
+                put("allow_user_fg_code", cfg.allowUserFgCode)
+                put("ad_block_enabled", cfg.adBlockEnabled)
+                put("popup_block_enabled", cfg.popupBlockEnabled)
+                put("updated_at", cfg.updatedAt)
+            }
+        }
+
         fun parseGlobalConfig(o: JSONObject?): GlobalAppConfig {
             if (o == null) return GlobalAppConfig()
             val secObj = o.optJSONObject("sections_config")
@@ -472,6 +522,11 @@ class SupabaseBusinessClient(
                 defaultWhatsapp = whatsappNum,
                 defaultAccountName = bankilyAccount
             )
+            val nativeLiveFallback = if (o.has("native_live_enabled")) {
+                o.optBoolean("native_live_enabled", true)
+            } else {
+                secMap["live_tv"] ?: true
+            }
 
             return GlobalAppConfig(
                 maintenanceMode = o.optBoolean("maintenance_mode", false),
@@ -494,7 +549,11 @@ class SupabaseBusinessClient(
                 addonsConfig = parseAddonsConfig(o.optJSONArray("addons_config")),
                 appIconUrl = o.optString("app_icon_url").takeIf { it != "null" }.orEmpty(),
                 storeLinksConfig = parseStoreLinksConfig(o.optJSONObject("store_links_config")),
-                channelsPatchConfig = parseChannelsPatchConfig(o.optJSONObject("channels_patch_config"))
+                channelsPatchConfig = parseChannelsPatchConfig(o.optJSONObject("channels_patch_config")),
+                websiteIntegrationConfig = parseWebsiteIntegrationConfig(
+                    o.optJSONObject("website_integration_config"),
+                    nativeLiveFallback = nativeLiveFallback
+                )
             )
         }
 
@@ -686,6 +745,18 @@ class SupabaseBusinessClient(
                                             }
                                         }
                                     }
+                                    val resolvedHdrsObj = s.optJSONObject("resolved_headers")
+                                    val resolvedHdrs = buildMap {
+                                        if (resolvedHdrsObj != null) {
+                                            val keys = resolvedHdrsObj.keys()
+                                            while (keys.hasNext()) {
+                                                val k = keys.next()
+                                                val v = resolvedHdrsObj.optString(k)
+                                                if (v.isNotBlank() && v != "null") put(k, v)
+                                            }
+                                        }
+                                    }
+                                    val resolvedExpIso = s.optString("resolved_expires_at").takeIf { it.isNotBlank() && it != "null" }
                                     add(
                                         CmsChannelSourceConfig(
                                             id = s.optString("id"),
@@ -698,7 +769,18 @@ class SupabaseBusinessClient(
                                             userAgent = s.optString("user_agent").takeIf { it.isNotBlank() && it != "null" },
                                             headers = hdrs,
                                             priorityOrder = s.optInt("priority_order", j),
-                                            healthStatus = s.optString("health_status", "UNVERIFIED").ifBlank { "UNVERIFIED" }
+                                            healthStatus = s.optString("health_status", "UNVERIFIED").ifBlank { "UNVERIFIED" },
+                                            audioUrl = s.optString("audio_url").takeIf { it.isNotBlank() && it != "null" },
+                                            resolvedUrl = s.optString("resolved_url").takeIf { it.isNotBlank() && it != "null" },
+                                            resolvedAudioUrl = s.optString("resolved_audio_url").takeIf { it.isNotBlank() && it != "null" },
+                                            resolvedHeaders = resolvedHdrs,
+                                            resolvedExpiresAtMs = parseIsoEpochMs(resolvedExpIso),
+                                            isEnabled = s.optBoolean("is_enabled", true),
+                                            autoFallbackEnabled = s.optBoolean("auto_fallback_enabled", true),
+                                            lastSuccessAt = s.optString("last_success_at").takeIf { it.isNotBlank() && it != "null" },
+                                            lastFailureAt = s.optString("last_failure_at").takeIf { it.isNotBlank() && it != "null" },
+                                            consecutiveFailures = s.optInt("consecutive_failures", 0),
+                                            needsRefresh = s.optBoolean("needs_refresh", false)
                                         )
                                     )
                                 }
@@ -801,6 +883,16 @@ class SupabaseBusinessClient(
                                                 put("headers_json", JSONObject(s.headers))
                                                 put("priority_order", s.priorityOrder)
                                                 put("health_status", s.healthStatus)
+                                                put("audio_url", s.audioUrl ?: "")
+                                                if (!s.resolvedUrl.isNullOrBlank()) put("resolved_url", s.resolvedUrl)
+                                                if (!s.resolvedAudioUrl.isNullOrBlank()) put("resolved_audio_url", s.resolvedAudioUrl)
+                                                if (s.resolvedHeaders.isNotEmpty()) put("resolved_headers", JSONObject(s.resolvedHeaders))
+                                                put("is_enabled", s.isEnabled)
+                                                put("auto_fallback_enabled", s.autoFallbackEnabled)
+                                                if (!s.lastSuccessAt.isNullOrBlank()) put("last_success_at", s.lastSuccessAt)
+                                                if (!s.lastFailureAt.isNullOrBlank()) put("last_failure_at", s.lastFailureAt)
+                                                put("consecutive_failures", s.consecutiveFailures)
+                                                put("needs_refresh", s.needsRefresh)
                                             }
                                         )
                                     }

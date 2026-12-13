@@ -5,7 +5,8 @@ import com.example.live.data.repositories.MatchedChannel
 
 enum class LiveSectionTab(val label: String) {
     LIVE_MATCHES("Fixtures"),
-    ALL_CHANNELS("Live Channels")
+    ALL_CHANNELS("Live Channels"),
+    WEBSITE_LIVE("Live Portal")
 }
 
 data class MatchWithChannels(

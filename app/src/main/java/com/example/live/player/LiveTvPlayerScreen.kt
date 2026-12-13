@@ -75,6 +75,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -176,6 +177,7 @@ fun LiveTvPlayerScreen(
     alternateSources: List<ChannelSourceEntity> = emptyList(),
     onReportSourceSuccess: (String) -> Unit = {},
     onReportSourceFailure: (suspend (LiveChannel, String, String) -> ChannelSourceEntity?)? = null,
+    onRecoverPlaybackOnRetry: (suspend (LiveChannel, String, String) -> com.example.live.data.models.ResolvedPlaybackConfig?)? = null,
     onSelectChannel: (LiveChannel) -> Unit,
     onToggleFavorite: (LiveChannel) -> Unit,
     onSearchChannels: (suspend (String) -> List<LiveChannel>)? = null,
@@ -193,12 +195,15 @@ fun LiveTvPlayerScreen(
     var activeAudioStreamUrl by remember(channel.id, channel.audioStreamUrl) { mutableStateOf(channel.audioStreamUrl) }
     var activeUserAgent by remember(channel.id, channel.userAgent) { mutableStateOf(channel.userAgent) }
     var activeReferer by remember(channel.id, channel.referer) { mutableStateOf(channel.referer) }
+    var activeExtraHeaders by remember(channel.id, channel.headers) { mutableStateOf(channel.headers) }
     var failedUrlsInSession by remember(channel.id) { mutableStateOf(emptySet<String>()) }
 
     var showControls by remember { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
-    var isLandscape by remember { mutableStateOf(true) }
+    var isRecoveringRetry by remember { mutableStateOf(false) }
+    val isWebsitePortalChannel = remember(channel.providerId) { channel.providerId == "website_integration" }
+    var isLandscape by rememberSaveable(channel.id) { mutableStateOf(!isWebsitePortalChannel) }
     var aspectMode by remember { mutableStateOf(LiveAspectMode.FIT) }
     var retryToken by remember { mutableIntStateOf(0) }
     var reconnectAttempt by remember { mutableIntStateOf(0) }
@@ -217,6 +222,7 @@ fun LiveTvPlayerScreen(
     val latestPreferences by rememberUpdatedState(preferences)
     val latestOnReportSourceSuccess by rememberUpdatedState(onReportSourceSuccess)
     val latestOnReportSourceFailure by rememberUpdatedState(onReportSourceFailure)
+    val latestOnRecoverPlaybackOnRetry by rememberUpdatedState(onRecoverPlaybackOnRetry)
     val streamResolver = remember {
         LiveStreamResolver(
             BeyondApplication.httpClient(connectTimeoutSec = 8L, readTimeoutSec = 12L)
@@ -445,7 +451,7 @@ fun LiveTvPlayerScreen(
     }
 
     // Resolve live URL & headers natively off main thread, then prepare inside single ExoPlayer
-    LaunchedEffect(channel.id, activeStreamUrl, activeAudioStreamUrl, activeUserAgent, activeReferer, retryToken) {
+    LaunchedEffect(channel.id, activeStreamUrl, activeAudioStreamUrl, activeUserAgent, activeReferer, activeExtraHeaders, retryToken) {
         if (isPlayerReleased.get()) return@LaunchedEffect
         val rawUrl = activeStreamUrl.trim()
         val rawAudioUrl = activeAudioStreamUrl?.trim()?.takeIf { it.isNotBlank() }
@@ -475,7 +481,7 @@ fun LiveTvPlayerScreen(
                 audioStreamUrl = rawAudioUrl,
                 userAgent = effectiveUa,
                 referer = activeReferer,
-                headers = channel.headers
+                headers = activeExtraHeaders
             )
         }
         if (isPlayerReleased.get()) return@LaunchedEffect
@@ -806,7 +812,7 @@ fun LiveTvPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        if (isBuffering && playerError == null && !isInPipMode) {
+        if ((isBuffering || isRecoveringRetry) && playerError == null && !isInPipMode) {
             Box(
                 modifier = Modifier.align(Alignment.Center),
                 contentAlignment = Alignment.Center
@@ -820,15 +826,39 @@ fun LiveTvPlayerScreen(
 
         // Error / Reconnecting Overlay
         val currentErr = playerError
-        if (currentErr != null && !isInPipMode) {
+        if (currentErr != null && !isRecoveringRetry && !isInPipMode) {
             com.example.ui.components.BeyondConnectionErrorView(
                 detailText = currentErr,
                 goBackLabel = "Switch Channel",
                 onGoBack = { showChannelDrawer = true },
                 onTryAgain = {
-                    reconnectAttempt = 0
-                    playerError = null
-                    retryToken += 1
+                    val recoverFn = latestOnRecoverPlaybackOnRetry
+                    if (recoverFn != null) {
+                        isRecoveringRetry = true
+                        isBuffering = true
+                        playerError = null
+                        coroutineScope.launch {
+                            try {
+                                val recovered = recoverFn(latestChannel, latestActiveStreamUrl, currentErr)
+                                if (recovered != null && recovered.streamUrl.isNotBlank()) {
+                                    activeStreamUrl = recovered.streamUrl
+                                    activeAudioStreamUrl = recovered.audioStreamUrl
+                                    activeUserAgent = recovered.userAgent ?: latestChannel.userAgent
+                                    activeReferer = recovered.referer ?: latestChannel.referer
+                                    activeExtraHeaders = recovered.headers.ifEmpty { latestChannel.headers }
+                                }
+                            } finally {
+                                isRecoveringRetry = false
+                                reconnectAttempt = 0
+                                playerError = null
+                                retryToken += 1
+                            }
+                        }
+                    } else {
+                        reconnectAttempt = 0
+                        playerError = null
+                        retryToken += 1
+                    }
                 },
                 modifier = Modifier.displayCutoutPadding()
             )

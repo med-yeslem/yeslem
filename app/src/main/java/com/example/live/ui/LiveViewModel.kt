@@ -1,11 +1,18 @@
 package com.example.live.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.beyond.business.ManagedPlaylist
+import com.example.beyond.business.ManagedPlaylistChannel
+import com.example.beyond.business.PlaylistChannelsPage
+import com.example.beyond.business.PlaylistJsonMapper
+import com.example.beyond.business.SupabaseBusinessClient
 import com.example.live.data.api.LivescoreFootballProvider
 import com.example.live.data.api.SupabaseRestClient
+import org.json.JSONObject
 import com.example.live.data.database.LiveCredentialVault
 import com.example.live.data.database.LiveDatabase
 import com.example.live.data.models.CalendarDaySlot
@@ -227,6 +234,38 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
     private var activeDirectoryFilterSignature: String = ""
     private var directoryQueryJob: Job? = null
 
+    data class OpenedPlaylistState(
+        val playlist: ManagedPlaylist? = null,
+        val channels: List<ManagedPlaylistChannel> = emptyList(),
+        val categories: List<String> = emptyList(),
+        val selectedCategory: String = "ALL",
+        val query: String = "",
+        val totalCount: Int = 0,
+        val hasMore: Boolean = false,
+        val isLoading: Boolean = false,
+        val isLoadingMore: Boolean = false,
+        val errorMessage: String? = null
+    )
+
+    private val playlistBusinessClient = SupabaseBusinessClient(credentialVault)
+    val dynamicStreamResolver = com.example.live.data.api.DynamicStreamResolverRepository(
+        businessClient = playlistBusinessClient,
+        iptvRepository = iptvRepository,
+        streamResolver = com.example.live.data.api.LiveStreamResolver(
+            com.example.BeyondApplication.httpClient(connectTimeoutSec = 8L, readTimeoutSec = 12L)
+        )
+    )
+    private val playlistPageCachePrefs = application.getSharedPreferences(
+        "beyond_business_snapshot",
+        Context.MODE_PRIVATE
+    )
+    private val _publicPlaylists = MutableStateFlow<List<ManagedPlaylist>>(emptyList())
+    val publicPlaylists: StateFlow<List<ManagedPlaylist>> = _publicPlaylists.asStateFlow()
+
+    private val _openedPlaylistState = MutableStateFlow(OpenedPlaylistState())
+    val openedPlaylistState: StateFlow<OpenedPlaylistState> = _openedPlaylistState.asStateFlow()
+    private var openedPlaylistJob: Job? = null
+
     private val _matchDetailBundle = MutableStateFlow<MatchDetailBundle?>(null)
     val matchDetailBundle: StateFlow<MatchDetailBundle?> = _matchDetailBundle.asStateFlow()
 
@@ -266,8 +305,14 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
 
     fun applyCmsChannelsState(cmsState: com.example.beyond.business.CmsLiveChannelsState) {
         val catImageSig = cmsState.categories.joinToString(",") { "${it.id}:${it.displayOrder}:${it.isEnabled}:${it.imageUrl}" }
+        val chSig = cmsState.publishedChannels.joinToString(",") { ch ->
+            val srcSig = ch.sources.joinToString(";") { s ->
+                "${s.id}:${s.streamUrl.hashCode()}:${s.resolvedUrl?.hashCode() ?: 0}:${s.resolvedExpiresAtMs}:${s.isEnabled}:${s.needsRefresh}:${s.healthStatus}"
+            }
+            "${ch.id}:${ch.sortOrder}:${ch.healthStatus}:[$srcSig]"
+        }
         val supSig = "${cmsState.suppressedChannelKeys.size}|${cmsState.suppressedChannelNames.size}"
-        val signature = "${cmsState.channelsMasterEnabled}|${cmsState.channelsCmsVersion}|${cmsState.publishedChannels.size}|$catImageSig|$supSig"
+        val signature = "${cmsState.channelsMasterEnabled}|${cmsState.channelsCmsVersion}|${cmsState.publishedChannels.size}|$catImageSig|$chSig|$supSig"
         _cmsChannelsState.value = cmsState
         if (signature == lastSyncedCmsSignature) return
         lastSyncedCmsSignature = signature
@@ -1649,11 +1694,21 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
             inspectChannel(channel)
             return
         }
+        val initialResolved = dynamicStreamResolver.getCachedOrPrimaryConfig(channel, _cmsChannelsState.value)
+        val readyChannel = channel.copy(
+            streamUrl = initialResolved.streamUrl.ifBlank { channel.streamUrl },
+            audioStreamUrl = initialResolved.audioStreamUrl ?: channel.audioStreamUrl,
+            streamFormat = initialResolved.streamFormat.ifBlank { channel.streamFormat },
+            playerType = initialResolved.playerType.ifBlank { channel.playerType },
+            headers = initialResolved.headers.ifEmpty { channel.headers },
+            userAgent = initialResolved.userAgent ?: channel.userAgent,
+            referer = initialResolved.referer ?: channel.referer
+        )
         _inspectedChannel.value = null
-        _activeLiveChannel.value = channel
+        _activeLiveChannel.value = readyChannel
         launchSafely {
-            iptvRepository.markChannelWatched(channel.id)
-            _activeChannelAlternateSources.value = iptvRepository.getAlternateSourcesForChannel(channel)
+            iptvRepository.markChannelWatched(readyChannel.id)
+            _activeChannelAlternateSources.value = iptvRepository.getAlternateSourcesForChannel(readyChannel)
         }
     }
 
@@ -1713,6 +1768,43 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
         return try {
             iptvRepository.markSourceFailed(failedStreamUrl, reason)
             iptvRepository.getFailoverSource(channel, failedStreamUrl)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    suspend fun recoverChannelOnRetry(
+        channel: LiveChannel,
+        failedStreamUrl: String,
+        reason: String,
+        onGlobalCmsRefreshRequested: () -> Unit = {}
+    ): com.example.live.data.models.ResolvedPlaybackConfig? {
+        return try {
+            val recovered = dynamicStreamResolver.recoverPlaybackOnTryAgain(
+                channel = channel,
+                failedStreamUrl = failedStreamUrl,
+                failureReason = reason,
+                cmsState = _cmsChannelsState.value,
+                preferences = playbackPreferences.value,
+                onGlobalCmsRefreshRequested = onGlobalCmsRefreshRequested
+            )
+            if (recovered != null) {
+                iptvRepository.applyResolvedChannelPlayback(channel.id, recovered)
+                val active = _activeLiveChannel.value
+                if (active != null && active.id == channel.id) {
+                    _activeLiveChannel.value = active.copy(
+                        streamUrl = recovered.streamUrl,
+                        audioStreamUrl = recovered.audioStreamUrl,
+                        streamFormat = recovered.streamFormat.ifBlank { active.streamFormat },
+                        headers = recovered.headers.ifEmpty { active.headers },
+                        userAgent = recovered.userAgent ?: active.userAgent,
+                        referer = recovered.referer ?: active.referer
+                    )
+                }
+            }
+            recovered
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -2039,6 +2131,148 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
             footballRepository.clearCachedFixtures()
             _statusMessage.value = "Cleared cached match schedules"
         }
+    }
+
+    // =========================================================================
+    // Public Branded Playlists (Published in Live TV)
+    // =========================================================================
+
+    fun applyPublicPlaylists(playlists: List<ManagedPlaylist>) {
+        val visible = playlists.filter { it.isActive && it.isPublished }
+        _publicPlaylists.value = visible
+        val opened = _openedPlaylistState.value.playlist
+        if (opened != null) {
+            val updated = visible.firstOrNull { it.id == opened.id }
+            if (updated == null) {
+                closePlaylistCollection()
+            } else if (updated != opened) {
+                _openedPlaylistState.value = _openedPlaylistState.value.copy(playlist = updated)
+            }
+        }
+    }
+
+    fun openPlaylistCollection(playlist: ManagedPlaylist) {
+        openedPlaylistJob?.cancel()
+        val cachedFirst = readCachedPlaylistPage(playlist.id)
+        _openedPlaylistState.value = OpenedPlaylistState(
+            playlist = playlist,
+            channels = cachedFirst?.channels.orEmpty(),
+            categories = cachedFirst?.categories.orEmpty(),
+            selectedCategory = "ALL",
+            query = "",
+            totalCount = cachedFirst?.totalCount ?: playlist.channelCount,
+            hasMore = cachedFirst?.hasMore ?: (playlist.channelCount > 50),
+            isLoading = true,
+            isLoadingMore = false,
+            errorMessage = null
+        )
+        loadOpenedPlaylistPage(reset = true)
+    }
+
+    fun closePlaylistCollection() {
+        openedPlaylistJob?.cancel()
+        _openedPlaylistState.value = OpenedPlaylistState()
+    }
+
+    fun updateOpenedPlaylistQuery(query: String) {
+        val current = _openedPlaylistState.value
+        if (current.playlist == null || current.query == query) return
+        _openedPlaylistState.value = current.copy(query = query)
+        openedPlaylistJob?.cancel()
+        openedPlaylistJob = launchSafely {
+            delay(280)
+            loadOpenedPlaylistPage(reset = true)
+        }
+    }
+
+    fun selectOpenedPlaylistCategory(category: String) {
+        val current = _openedPlaylistState.value
+        if (current.playlist == null || current.selectedCategory == category) return
+        _openedPlaylistState.value = current.copy(selectedCategory = category)
+        openedPlaylistJob?.cancel()
+        loadOpenedPlaylistPage(reset = true)
+    }
+
+    fun loadMoreOpenedPlaylistChannels() {
+        val current = _openedPlaylistState.value
+        if (current.playlist == null || current.isLoading || current.isLoadingMore || !current.hasMore) return
+        loadOpenedPlaylistPage(reset = false)
+    }
+
+    private fun loadOpenedPlaylistPage(reset: Boolean) {
+        val current = _openedPlaylistState.value
+        val playlist = current.playlist ?: return
+        val offset = if (reset) 0 else current.channels.size
+        val query = current.query.trim()
+        val category = current.selectedCategory.trim()
+
+        openedPlaylistJob = launchSafely {
+            _openedPlaylistState.value = _openedPlaylistState.value.copy(
+                isLoading = reset && current.channels.isEmpty(),
+                isLoadingMore = !reset,
+                errorMessage = null
+            )
+
+            val payload = JSONObject().apply {
+                put("playlistId", playlist.id)
+                if (query.isNotBlank()) put("query", query)
+                if (category.isNotBlank() && !category.equals("ALL", ignoreCase = true)) {
+                    put("category", category)
+                }
+                put("limit", 50)
+                put("offset", offset)
+            }
+
+            val res = playlistBusinessClient.invokeClientApi(
+                action = "get_playlist_channels",
+                payload = payload,
+                requireUserToken = false
+            ).map { PlaylistJsonMapper.parsePlaylistChannelsPage(it) }
+
+            res.onSuccess { page ->
+                if (reset && query.isBlank() && (category.isBlank() || category.equals("ALL", ignoreCase = true))) {
+                    persistCachedPlaylistPage(playlist.id, page)
+                }
+                val latest = _openedPlaylistState.value
+                if (latest.playlist?.id != playlist.id) return@onSuccess
+                val mergedChannels = if (reset) {
+                    page.channels
+                } else {
+                    (latest.channels + page.channels).distinctBy { it.id }
+                }
+                _openedPlaylistState.value = latest.copy(
+                    playlist = page.playlist ?: latest.playlist,
+                    channels = mergedChannels,
+                    categories = page.categories.ifEmpty { latest.categories },
+                    totalCount = page.totalCount,
+                    hasMore = page.hasMore,
+                    isLoading = false,
+                    isLoadingMore = false,
+                    errorMessage = null
+                )
+            }.onFailure { err ->
+                val latest = _openedPlaylistState.value
+                _openedPlaylistState.value = latest.copy(
+                    isLoading = false,
+                    isLoadingMore = false,
+                    errorMessage = if (latest.channels.isEmpty()) (err.message ?: "Unable to load playlist") else null
+                )
+            }
+        }
+    }
+
+    private fun persistCachedPlaylistPage(playlistId: String, page: PlaylistChannelsPage) {
+        runCatching {
+            playlistPageCachePrefs.edit()
+                .putString("cached_playlist_page_$playlistId", PlaylistJsonMapper.serializePlaylistChannelsPage(page).toString())
+                .apply()
+        }
+    }
+
+    private fun readCachedPlaylistPage(playlistId: String): PlaylistChannelsPage? {
+        val raw = playlistPageCachePrefs.getString("cached_playlist_page_$playlistId", null)
+        if (raw.isNullOrBlank()) return null
+        return runCatching { PlaylistJsonMapper.parsePlaylistChannelsPage(JSONObject(raw)) }.getOrNull()
     }
 }
 

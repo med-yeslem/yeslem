@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -92,6 +93,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.example.beyond.business.WebsiteIntegrationConfig
+import com.example.beyond.website.BeyondWebsitePortalStage
+import com.example.beyond.website.WebsiteExtractedCatalog
+import com.example.beyond.website.rememberWebsiteEngineController
 import com.example.live.data.api.ArabicSportsCatalog
 import com.example.live.data.models.LiveChannel
 import com.example.live.domain.models.LiveSectionTab
@@ -120,6 +125,12 @@ private val FILTER_LANGUAGE_OPTIONS = listOf("Arabic", "English", "French", "Spa
 fun LiveHubScreen(
     viewModel: LiveViewModel,
     onWatchChannel: (LiveChannel) -> Unit = { viewModel.playLiveChannel(it) },
+    websiteConfig: WebsiteIntegrationConfig = WebsiteIntegrationConfig(),
+    sectionsConfig: Map<String, Boolean> = emptyMap(),
+    userWebsiteFgCode: String = "",
+    onSaveUserWebsiteFgCode: (String) -> Unit = {},
+    onClearUserWebsiteFgCode: () -> Unit = {},
+    injectedWebsiteCatalog: WebsiteExtractedCatalog? = null,
     modifier: Modifier = Modifier
 ) {
     val strings = LocalAppStrings.current
@@ -150,9 +161,45 @@ fun LiveHubScreen(
     val isLoadingMoreChannels by viewModel.isLoadingMoreChannels.collectAsState()
     val isLoadingOlderFixtures by viewModel.isLoadingOlderFixtures.collectAsState()
     val hasMoreOlderFixtures by viewModel.hasMoreOlderFixtures.collectAsState()
+    val publicPlaylists by viewModel.publicPlaylists.collectAsState()
+    val openedPlaylistState by viewModel.openedPlaylistState.collectAsState()
 
     var showFilterSheet by remember { mutableStateOf(false) }
     var openedCategoryFolderId by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val showFixturesTab = sectionsConfig["football"] != false
+    val showNativeChannelsTab = websiteConfig.nativeLiveTvEnabled && sectionsConfig["live_tv"] != false
+    val showWebsiteTab = websiteConfig.isLiveSectionVisible
+    val visibleTabs = remember(showFixturesTab, showNativeChannelsTab, showWebsiteTab) {
+        buildList {
+            if (showFixturesTab) add(LiveSectionTab.LIVE_MATCHES)
+            if (showNativeChannelsTab) add(LiveSectionTab.ALL_CHANNELS)
+            if (showWebsiteTab) add(LiveSectionTab.WEBSITE_LIVE)
+        }.ifEmpty { listOf(LiveSectionTab.LIVE_MATCHES) }
+    }
+
+    LaunchedEffect(visibleTabs, selectedTab) {
+        if (selectedTab !in visibleTabs) {
+            viewModel.selectTab(visibleTabs.first())
+        }
+    }
+
+    val websiteController = rememberWebsiteEngineController()
+    var selectedWebsiteCategory by rememberSaveable { mutableStateOf("All") }
+    var userWebsiteFgDraft by rememberSaveable(userWebsiteFgCode) { mutableStateOf(userWebsiteFgCode) }
+    var showWebsiteFgEditor by rememberSaveable { mutableStateOf(false) }
+    val effectiveWebsiteFgCode = remember(
+        websiteConfig.allowUserFgCode,
+        websiteConfig.shareFgCodeWithUsers,
+        websiteConfig.fgCode,
+        userWebsiteFgCode
+    ) {
+        when {
+            websiteConfig.allowUserFgCode && userWebsiteFgCode.isNotBlank() -> userWebsiteFgCode.trim()
+            websiteConfig.shareFgCodeWithUsers && websiteConfig.fgCode.isNotBlank() -> websiteConfig.fgCode.trim()
+            else -> ""
+        }
+    }
 
     val activeFilterCount = remember(
         selectedChannelCategory,
@@ -179,8 +226,16 @@ fun LiveHubScreen(
         }
     }
 
-    BackHandler(enabled = selectedTab == LiveSectionTab.ALL_CHANNELS && openedFolder != null) {
-        openedCategoryFolderId = null
+    BackHandler(enabled = selectedTab == LiveSectionTab.ALL_CHANNELS && (openedPlaylistState.playlist != null || openedFolder != null)) {
+        if (openedPlaylistState.playlist != null) {
+            viewModel.closePlaylistCollection()
+        } else {
+            openedCategoryFolderId = null
+        }
+    }
+
+    BackHandler(enabled = selectedTab == LiveSectionTab.WEBSITE_LIVE && showWebsiteTab && (websiteController.canGoBack || websiteController.catalog.isVideoStageActive)) {
+        websiteController.goBack()
     }
 
     LaunchedEffect(Unit) {
@@ -193,17 +248,41 @@ fun LiveHubScreen(
         categorizedDirectory.uncategorizedChannels.chunked(2)
     }
     val openedFolderRows = remember(openedFolder) { openedFolder?.channels.orEmpty().chunked(2) }
+    val openedPlaylistChannelRows = remember(openedPlaylistState.channels) {
+        openedPlaylistState.channels.chunked(2)
+    }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(listState, selectedTab, channelRows.size, hasMoreRemoteChannels, isLoadingMoreChannels) {
-        if (selectedTab != LiveSectionTab.ALL_CHANNELS || !hasMoreRemoteChannels || isLoadingMoreChannels) return@LaunchedEffect
+    LaunchedEffect(
+        listState,
+        selectedTab,
+        channelRows.size,
+        hasMoreRemoteChannels,
+        isLoadingMoreChannels,
+        openedPlaylistState.playlist?.id,
+        openedPlaylistState.channels.size,
+        openedPlaylistState.hasMore,
+        openedPlaylistState.isLoadingMore
+    ) {
+        if (selectedTab != LiveSectionTab.ALL_CHANNELS) return@LaunchedEffect
+        val isPlaylistOpen = openedPlaylistState.playlist != null
+        val canLoadPlaylist = isPlaylistOpen && openedPlaylistState.hasMore && !openedPlaylistState.isLoadingMore && !openedPlaylistState.isLoading
+        val canLoadDirectory = !isPlaylistOpen && hasMoreRemoteChannels && !isLoadingMoreChannels
+        if (!canLoadPlaylist && !canLoadDirectory) return@LaunchedEffect
+
         snapshotFlow {
             val layout = listState.layoutInfo
             val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
             lastVisible to layout.totalItemsCount
         }.collect { (lastVisible, totalItems) ->
-            if (totalItems > 4 && lastVisible >= totalItems - 6 && hasMoreRemoteChannels && !isLoadingMoreChannels) {
-                viewModel.loadMoreRemoteChannels()
+            if (isPlaylistOpen) {
+                if (totalItems > 4 && lastVisible >= totalItems - 6 && openedPlaylistState.hasMore && !openedPlaylistState.isLoadingMore) {
+                    viewModel.loadMoreOpenedPlaylistChannels()
+                }
+            } else {
+                if (totalItems > 4 && lastVisible >= totalItems - 6 && hasMoreRemoteChannels && !isLoadingMoreChannels) {
+                    viewModel.loadMoreRemoteChannels()
+                }
             }
         }
     }
@@ -341,16 +420,72 @@ fun LiveHubScreen(
             .nestedScroll(nestedScrollConnection)
             .testTag("live_hub_screen")
     ) {
+        if (selectedTab == LiveSectionTab.WEBSITE_LIVE && showWebsiteTab) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                LiveTopHeaderBar(
+                    isBusy = isProviderBusy || isLoadingFixtures,
+                    sidePadding = sidePadding,
+                    onRefresh = { websiteController.refresh() },
+                    refreshTag = "live_refresh_button",
+                    showRefreshAction = false
+                )
+                LiveTwoStepSwitcherRow(
+                    selectedTab = selectedTab,
+                    visibleTabs = visibleTabs,
+                    totalChannelCount = totalChannelCount,
+                    websiteLabel = websiteConfig.effectiveDisplayName(),
+                    websiteChannelCount = websiteController.catalog.channels.size,
+                    sidePadding = sidePadding,
+                    enableRichMotion = runtimeConfig.enableRichMotion,
+                    strings = strings,
+                    containerTag = "live_two_step_switcher",
+                    tabTagPrefix = "live_tab_",
+                    onSelectTab = { tab -> viewModel.selectTab(tab) }
+                )
+                BeyondWebsitePortalStage(
+                    config = websiteConfig,
+                    effectiveFgCode = effectiveWebsiteFgCode,
+                    controller = websiteController,
+                    selectedCategory = selectedWebsiteCategory,
+                    sidePadding = sidePadding,
+                    userFgCodeDraft = userWebsiteFgDraft,
+                    savedUserFgCode = userWebsiteFgCode,
+                    showFgCodeEditor = showWebsiteFgEditor,
+                    injectedTestCatalog = injectedWebsiteCatalog,
+                    onUserFgCodeDraftChange = { userWebsiteFgDraft = it },
+                    onToggleFgCodeEditor = { showWebsiteFgEditor = it },
+                    onApplyUserFgCode = { code ->
+                        val clean = code.trim()
+                        if (clean.isNotBlank()) {
+                            onSaveUserWebsiteFgCode(clean)
+                            websiteController.applyFgCode(clean)
+                            showWebsiteFgEditor = false
+                        }
+                    },
+                    onClearUserFgCode = {
+                        userWebsiteFgDraft = ""
+                        onClearUserWebsiteFgCode()
+                        showWebsiteFgEditor = false
+                    },
+                    onSelectCategory = { selectedWebsiteCategory = it },
+                    onWatchResolvedChannel = { resolvedChannel -> onWatchChannel(resolvedChannel) },
+                    onToggleChannelFavorite = { ch -> viewModel.toggleFavorite(ch) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                )
+            }
+        } else {
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .testTag(
-                    if (selectedTab == LiveSectionTab.LIVE_MATCHES) {
-                        "football_matches_section"
-                    } else {
-                        "live_channels_grid"
-                    }
+                    if (selectedTab == LiveSectionTab.LIVE_MATCHES) "football_matches_section"
+                    else "live_channels_grid"
                 ),
             contentPadding = PaddingValues(bottom = 84.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -365,11 +500,14 @@ fun LiveHubScreen(
                 )
             }
 
-            // Clean 2-Step Monochrome Switcher: [ Fixtures ] | [ Live Channels ]
+            // Clean Switcher Row: [ Fixtures ] | [ Live Channels ] | Optional [ Website Portal ]
             item(key = "live_two_step_switcher") {
                 LiveTwoStepSwitcherRow(
                     selectedTab = selectedTab,
+                    visibleTabs = visibleTabs,
                     totalChannelCount = totalChannelCount,
+                    websiteLabel = websiteConfig.effectiveDisplayName(),
+                    websiteChannelCount = websiteController.catalog.channels.size,
                     sidePadding = sidePadding,
                     enableRichMotion = runtimeConfig.enableRichMotion,
                     strings = strings,
@@ -377,7 +515,7 @@ fun LiveHubScreen(
                     tabTagPrefix = "live_tab_",
                     onSelectTab = { tab ->
                         viewModel.selectTab(tab)
-                        if (tab == LiveSectionTab.ALL_CHANNELS) {
+                        if (tab == LiveSectionTab.ALL_CHANNELS || tab == LiveSectionTab.WEBSITE_LIVE) {
                             coroutineScope.launch { listState.scrollToItem(0) }
                         }
                     }
@@ -572,6 +710,129 @@ fun LiveHubScreen(
                         }
                     }
                 }
+            } else if (openedPlaylistState.playlist != null) {
+                val activePlaylist = openedPlaylistState.playlist!!
+                item(key = "opened_playlist_header_${activePlaylist.id}") {
+                    LiveOpenedPlaylistHeader(
+                        state = openedPlaylistState,
+                        backContentDescription = strings.backLabel,
+                        onBack = { viewModel.closePlaylistCollection() },
+                        onQueryChange = { viewModel.updateOpenedPlaylistQuery(it) },
+                        onCategorySelect = { viewModel.selectOpenedPlaylistCategory(it) },
+                        modifier = Modifier.padding(horizontal = sidePadding, vertical = 6.dp)
+                    )
+                }
+
+                when {
+                    openedPlaylistState.isLoading && openedPlaylistState.channels.isEmpty() -> {
+                        item(key = "opened_playlist_loading") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 48.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                BeyondInfinityLoader(subtitle = "Loading ${activePlaylist.name}...")
+                            }
+                        }
+                    }
+                    !openedPlaylistState.errorMessage.isNullOrBlank() && openedPlaylistState.channels.isEmpty() -> {
+                        item(key = "opened_playlist_error") {
+                            LiveEmptySetupCard(
+                                title = "Unable to load playlist",
+                                message = openedPlaylistState.errorMessage ?: "Please check your connection",
+                                actionLabel = strings.retryLabel,
+                                onActionClick = { viewModel.openPlaylistCollection(activePlaylist) }
+                            )
+                        }
+                    }
+                    openedPlaylistState.channels.isEmpty() -> {
+                        item(key = "opened_playlist_empty") {
+                            LiveEmptySetupCard(
+                                title = strings.noMatchingChannelsMsg,
+                                message = if (openedPlaylistState.query.isNotBlank()) {
+                                    "\"${openedPlaylistState.query.trim()}\""
+                                } else {
+                                    "No active channels in this playlist section"
+                                },
+                                actionLabel = strings.clearSearchAction,
+                                onActionClick = {
+                                    viewModel.updateOpenedPlaylistQuery("")
+                                    viewModel.selectOpenedPlaylistCategory("ALL")
+                                }
+                            )
+                        }
+                    }
+                    else -> {
+                        items(
+                            items = openedPlaylistChannelRows,
+                            key = { pair -> "pl_ch_${pair.joinToString("_") { it.id }}" },
+                            contentType = { "channel_row" }
+                        ) { pair ->
+                            val ch0 = pair[0].toLiveChannel(
+                                playlistName = activePlaylist.name,
+                                playlistLogoUrl = activePlaylist.logoUrl,
+                                playlistRelayBaseUrl = activePlaylist.relayBaseUrl
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = sidePadding),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                LiveChannelGridButton(
+                                    channel = ch0,
+                                    onClick = { onWatchChannel(ch0) },
+                                    onToggleFavorite = { viewModel.toggleFavorite(ch0) },
+                                    onLongClick = { viewModel.inspectChannel(ch0) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (pair.size > 1) {
+                                    val ch1 = pair[1].toLiveChannel(
+                                        playlistName = activePlaylist.name,
+                                        playlistLogoUrl = activePlaylist.logoUrl,
+                                        playlistRelayBaseUrl = activePlaylist.relayBaseUrl
+                                    )
+                                    LiveChannelGridButton(
+                                        channel = ch1,
+                                        onClick = { onWatchChannel(ch1) },
+                                        onToggleFavorite = { viewModel.toggleFavorite(ch1) },
+                                        onLongClick = { viewModel.inspectChannel(ch1) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                } else {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+
+                        if (openedPlaylistState.isLoadingMore) {
+                            item(key = "opened_playlist_loading_more") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 16.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                                }
+                            }
+                        } else if (openedPlaylistState.hasMore) {
+                            item(key = "opened_playlist_load_more_btn") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = sidePadding, vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    OutlinedButton(onClick = { viewModel.loadMoreOpenedPlaylistChannels() }) {
+                                        Text("Load More Channels")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             } else if (isTopLevelCategoriesMode && openedFolder != null) {
                 item(key = "opened_category_header") {
                     Row(
@@ -649,7 +910,39 @@ fun LiveHubScreen(
                         }
                     }
                 }
-            } else if (isTopLevelCategoriesMode && (folderRows.isNotEmpty() || uncategorizedRows.isNotEmpty())) {
+            } else if (isTopLevelCategoriesMode && (publicPlaylists.isNotEmpty() || folderRows.isNotEmpty() || uncategorizedRows.isNotEmpty())) {
+                if (publicPlaylists.isNotEmpty()) {
+                    item(key = "live_playlists_section_title") {
+                        Text(
+                            text = "Playlists (${publicPlaylists.size})",
+                            color = MaterialTheme.colorScheme.onBackground,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier
+                                .padding(horizontal = sidePadding, vertical = 4.dp)
+                                .testTag("live_playlists_section_title")
+                        )
+                    }
+                    item(key = "live_playlists_carousel") {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = sidePadding),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("live_playlists_carousel")
+                        ) {
+                            items(
+                                items = publicPlaylists,
+                                key = { "pl_card_${it.id}" }
+                            ) { playlist ->
+                                LivePlaylistCollectionCard(
+                                    playlist = playlist,
+                                    onClick = { viewModel.openPlaylistCollection(playlist) }
+                                )
+                            }
+                        }
+                    }
+                }
                 if (folderRows.isNotEmpty()) {
                     item(key = "live_categories_section_title") {
                         Text(
@@ -858,6 +1151,7 @@ fun LiveHubScreen(
                 }
             }
         }
+        }
 
         // Scroll-up reveal Header + Switcher when deeply scrolled
         AnimatedVisibility(
@@ -881,7 +1175,10 @@ fun LiveHubScreen(
                 )
                 LiveTwoStepSwitcherRow(
                     selectedTab = selectedTab,
+                    visibleTabs = visibleTabs,
                     totalChannelCount = totalChannelCount,
+                    websiteLabel = websiteConfig.effectiveDisplayName(),
+                    websiteChannelCount = websiteController.catalog.channels.size,
                     sidePadding = sidePadding,
                     enableRichMotion = runtimeConfig.enableRichMotion,
                     strings = strings,
@@ -890,7 +1187,7 @@ fun LiveHubScreen(
                     onSelectTab = { tab ->
                         viewModel.selectTab(tab)
                         revealFloatingHeader = false
-                        if (tab == LiveSectionTab.ALL_CHANNELS) {
+                        if (tab == LiveSectionTab.ALL_CHANNELS || tab == LiveSectionTab.WEBSITE_LIVE) {
                             coroutineScope.launch { listState.scrollToItem(0) }
                         }
                     }
@@ -1180,7 +1477,8 @@ private fun LiveTopHeaderBar(
     isBusy: Boolean,
     sidePadding: androidx.compose.ui.unit.Dp,
     onRefresh: () -> Unit,
-    refreshTag: String
+    refreshTag: String,
+    showRefreshAction: Boolean = true
 ) {
     val strings = LocalAppStrings.current
     Row(
@@ -1198,31 +1496,33 @@ private fun LiveTopHeaderBar(
             letterSpacing = (-0.5).sp
         )
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (isBusy) {
-                CircularProgressIndicator(
-                    color = MaterialTheme.colorScheme.primary,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier
-                        .padding(end = 8.dp)
-                        .size(20.dp)
-                )
-            } else {
-                IconButton(
-                    onClick = onRefresh,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .tvFocusable(shape = CircleShape)
-                        .testTag(refreshTag)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = strings.adminRefreshAction,
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp)
+        if (showRefreshAction) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.primary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier
+                            .padding(end = 8.dp)
+                            .size(20.dp)
                     )
+                } else {
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .tvFocusable(shape = CircleShape)
+                            .testTag(refreshTag)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = strings.adminRefreshAction,
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1232,7 +1532,10 @@ private fun LiveTopHeaderBar(
 @Composable
 private fun LiveTwoStepSwitcherRow(
     selectedTab: LiveSectionTab,
+    visibleTabs: List<LiveSectionTab> = listOf(LiveSectionTab.LIVE_MATCHES, LiveSectionTab.ALL_CHANNELS),
     totalChannelCount: Int,
+    websiteLabel: String = "Live Portal",
+    websiteChannelCount: Int = 0,
     sidePadding: androidx.compose.ui.unit.Dp,
     enableRichMotion: Boolean,
     strings: AppStrings,
@@ -1250,7 +1553,7 @@ private fun LiveTwoStepSwitcherRow(
             .testTag(containerTag),
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        LiveSectionTab.entries.forEach { tab ->
+        visibleTabs.forEach { tab ->
             val isSelected = tab == selectedTab
             val bgColor by animateColorAsState(
                 targetValue = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
@@ -1269,11 +1572,12 @@ private fun LiveTwoStepSwitcherRow(
             val tabTitle = when (tab) {
                 LiveSectionTab.LIVE_MATCHES -> strings.liveMatchesTab
                 LiveSectionTab.ALL_CHANNELS -> strings.liveChannelsTab
+                LiveSectionTab.WEBSITE_LIVE -> websiteLabel.ifBlank { "Live Portal" }
             }
-            val labelText = if (tab == LiveSectionTab.ALL_CHANNELS && totalChannelCount > 0) {
-                "$tabTitle ($totalChannelCount)"
-            } else {
-                tabTitle
+            val labelText = when {
+                tab == LiveSectionTab.ALL_CHANNELS && totalChannelCount > 0 -> "$tabTitle ($totalChannelCount)"
+                tab == LiveSectionTab.WEBSITE_LIVE && websiteChannelCount > 0 -> "$tabTitle ($websiteChannelCount)"
+                else -> tabTitle
             }
             Box(
                 modifier = Modifier
@@ -1293,10 +1597,12 @@ private fun LiveTwoStepSwitcherRow(
                 Text(
                     text = labelText,
                     color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                    fontSize = 13.5.sp,
+                    fontSize = 13.sp,
                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 6.dp)
                 )
             }
         }

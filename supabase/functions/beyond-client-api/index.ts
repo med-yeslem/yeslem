@@ -14,6 +14,7 @@ import {
   dispatchPushToUsers,
   processQualifyingPurchaseReferral,
 } from "../_shared/beyondBusiness.ts";
+import { resolveChannelStreamWithFallback } from "../_shared/streamResolver.ts";
 
 function extractErrorMessage(err: unknown): string {
   if (typeof err === "string") {
@@ -66,6 +67,28 @@ function decodeValidatedImageBase64(dataUrlOrB64: string): { bytes: Uint8Array; 
   return null;
 }
 
+function sanitizeGlobalConfigForClient(globalConfig: any) {
+  if (!globalConfig || typeof globalConfig !== "object") return globalConfig ?? null;
+  const rawWebsite = globalConfig.website_integration_config;
+  if (!rawWebsite || typeof rawWebsite !== "object") {
+    return globalConfig;
+  }
+  const shareFg = rawWebsite.share_fg_code_with_users === true;
+  const hasFgCode = typeof rawWebsite.fg_code === "string" && rawWebsite.fg_code.trim().length > 0;
+  return {
+    ...globalConfig,
+    native_live_enabled: globalConfig.native_live_enabled !== false,
+    website_integration_config: {
+      ...rawWebsite,
+      native_live_tv_enabled: rawWebsite.native_live_tv_enabled !== undefined
+        ? rawWebsite.native_live_tv_enabled !== false
+        : (globalConfig.native_live_enabled !== false),
+      fg_code: shareFg ? String(rawWebsite.fg_code ?? "") : "",
+      has_shared_fg_code: shareFg && hasFgCode,
+    },
+  };
+}
+
 async function trySendWhatsAppOwnerNotification(text: string): Promise<boolean> {
   const token = (Deno.env.get("WHATSAPP_ACCESS_TOKEN") ?? "").trim();
   const phoneId = (Deno.env.get("WHATSAPP_PHONE_NUMBER_ID") ?? "").trim();
@@ -94,7 +117,12 @@ async function trySendWhatsAppOwnerNotification(text: string): Promise<boolean> 
 
 async function fetchPublishedChannelsBundle(supabase: any, globalConfig: any) {
   try {
-    const [{ data: categories, error: catErr }, { data: channels, error: chErr }, { data: sources, error: srcErr }] = await Promise.all([
+    const [
+      { data: categories, error: catErr },
+      { data: channels, error: chErr },
+      { data: sources, error: srcErr },
+      { data: resolvedRows },
+    ] = await Promise.all([
       supabase
         .from("beyond_channel_categories")
         .select("id,name,slug,icon_name,image_url,display_order,is_enabled")
@@ -107,14 +135,23 @@ async function fetchPublishedChannelsBundle(supabase: any, globalConfig: any) {
         .order("name"),
       supabase
         .from("beyond_managed_channel_sources")
-        .select("id,channel_id,label,stream_url,stream_type,referer,user_agent,headers_json,audio_url,priority_order,health_status")
+        .select("id,channel_id,label,stream_url,stream_type,referer,user_agent,headers_json,audio_url,priority_order,health_status,auto_fallback_enabled,last_success_at,last_failure_at,consecutive_failures,needs_refresh")
         .eq("is_enabled", true)
         .order("priority_order")
         .order("created_at"),
+      supabase
+        .from("beyond_resolved_playbacks")
+        .select("server_id,resolved_url,resolved_audio_url,stream_format,player_type,headers_json,expires_at,validated_at,is_valid")
+        .eq("is_valid", true),
     ]);
 
     if (catErr || chErr || srcErr) {
       throw catErr || chErr || srcErr;
+    }
+
+    const resolvedByServer = new Map<string, any>();
+    for (const r of resolvedRows ?? []) {
+      resolvedByServer.set(String(r.server_id), r);
     }
 
     const enabledCategories = (categories ?? []).filter((c: any) => c.is_enabled !== false);
@@ -128,8 +165,19 @@ async function fetchPublishedChannelsBundle(supabase: any, globalConfig: any) {
     for (const s of sources ?? []) {
       const chId = String(s.channel_id ?? "");
       if (!chId) continue;
+      const pb = resolvedByServer.get(String(s.id));
+      const enrichedSource = {
+        ...s,
+        resolved_url: pb?.resolved_url ?? null,
+        resolved_audio_url: pb?.resolved_audio_url ?? null,
+        resolved_headers: pb?.headers_json ?? null,
+        resolved_format: pb?.stream_format ?? null,
+        resolved_player_type: pb?.player_type ?? null,
+        resolved_expires_at: pb?.expires_at ?? null,
+        resolved_validated_at: pb?.validated_at ?? null,
+      };
       const list = sourcesByChannel.get(chId) ?? [];
-      list.push(s);
+      list.push(enrichedSource);
       sourcesByChannel.set(chId, list);
     }
 
@@ -175,6 +223,22 @@ async function fetchPublishedChannelsBundle(supabase: any, globalConfig: any) {
       suppressedChannelKeys: [],
       suppressedChannelNames: [],
     };
+  }
+}
+
+async function fetchPublishedPlaylists(supabase: any) {
+  try {
+    const { data, error } = await supabase
+      .from("playlists")
+      .select("id,name,description,logo_url,category,is_active,is_published,relay_base_url,channel_count,updated_at")
+      .eq("is_published", true)
+      .eq("is_active", true)
+      .order("updated_at", { ascending: false })
+      .order("name", { ascending: true });
+    if (error) throw error;
+    return data ?? [];
+  } catch {
+    return [];
   }
 }
 
@@ -225,19 +289,180 @@ Deno.serve(async (req) => {
       supabase.from("beyond_card_payment_providers").select("provider_key,display_name,is_enabled,mode,supported_currencies").eq("is_enabled", true),
     ]);
 
-    const cmsChannels = await fetchPublishedChannelsBundle(supabase, globalConfig);
+    const [cmsChannels, publishedPlaylists] = await Promise.all([
+      fetchPublishedChannelsBundle(supabase, globalConfig),
+      fetchPublishedPlaylists(supabase),
+    ]);
 
     return jsonResponse({
       detectedCountryCode: validDetectedCountry,
       plans: plans ?? [],
       regionalPricing: regionalPricing ?? [],
-      globalConfig: globalConfig ?? null,
+      globalConfig: sanitizeGlobalConfigForClient(globalConfig),
       versionPolicy: versionPolicy ?? null,
       featurePermissions: featurePerms ?? [],
       announcements: announcements ?? [],
       referralConfig: referralConfig ?? [],
       cardProviders: cardProviders ?? [],
+      playlists: publishedPlaylists,
       ...cmsChannels,
+    });
+  }
+
+  if (action === "list_public_playlists") {
+    const publishedPlaylists = await fetchPublishedPlaylists(supabase);
+    return jsonResponse({ playlists: publishedPlaylists });
+  }
+
+  if (action === "get_playlist_channels") {
+    const playlistId = String(body?.playlistId ?? "").trim();
+    if (!playlistId) return jsonResponse({ error: "Missing playlistId" }, 400);
+
+    const { data: playlist, error: pErr } = await supabase
+      .from("playlists")
+      .select("id,name,description,logo_url,category,is_active,is_published,relay_base_url,channel_count,updated_at")
+      .eq("id", playlistId)
+      .eq("is_published", true)
+      .eq("is_active", true)
+      .maybeSingle();
+    if (pErr) return jsonResponse({ error: extractErrorMessage(pErr) }, 500);
+    if (!playlist) return jsonResponse({ error: "Playlist not found or unavailable" }, 404);
+
+    const rawLimit = Number(body?.limit ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 100) : 50;
+    const rawOffset = Number(body?.offset ?? 0);
+    const offset = Number.isFinite(rawOffset) ? Math.max(Math.trunc(rawOffset), 0) : 0;
+    const searchQuery = String(body?.query ?? "").trim();
+    const categoryFilter = String(body?.category ?? "").trim();
+
+    let chQuery = supabase
+      .from("playlist_channels")
+      .select("id,playlist_id,channel_name,stream_url,audio_stream_url,relay_url,logo_url,category,stream_format,player_type,import_status,status_reason,tvg_id,user_agent,referer,channel_order,is_active", { count: "exact" })
+      .eq("playlist_id", playlistId)
+      .eq("is_active", true);
+
+    if (categoryFilter && categoryFilter.toUpperCase() !== "ALL") {
+      chQuery = chQuery.eq("category", categoryFilter);
+    }
+    if (searchQuery) {
+      const safeLike = searchQuery.replace(/[,%()]/g, " ").trim();
+      if (safeLike) {
+        chQuery = chQuery.or(`channel_name.ilike.%${safeLike}%,category.ilike.%${safeLike}%`);
+      }
+    }
+
+    const [{ data: channels, count, error: chErr }, { data: categoryRows }, { data: managedBundleChannels }, { data: managedSources }, { data: validPlaybacks }] = await Promise.all([
+      chQuery
+        .order("channel_order", { ascending: true })
+        .order("channel_name", { ascending: true })
+        .range(offset, offset + limit - 1),
+      supabase
+        .from("playlist_channels")
+        .select("category")
+        .eq("playlist_id", playlistId)
+        .eq("is_active", true),
+      supabase
+        .from("beyond_managed_channels")
+        .select("id,channel_key,name")
+        .eq("is_enabled", true),
+      supabase
+        .from("beyond_managed_channel_sources")
+        .select("id,channel_id,priority_order,is_enabled,needs_refresh")
+        .eq("is_enabled", true)
+        .order("priority_order"),
+      supabase
+        .from("beyond_resolved_playbacks")
+        .select("server_id,channel_id,resolved_url,resolved_audio_url,stream_format,player_type,headers_json,expires_at,is_valid")
+        .eq("is_valid", true),
+    ]);
+
+    if (chErr) return jsonResponse({ error: extractErrorMessage(chErr) }, 500);
+
+    // Overlay fresh globally resolved URL + extracted headers for any playlist channel managed by Beyond Sync
+    const playbackByServerId = new Map<string, any>();
+    for (const pb of validPlaybacks ?? []) {
+      const expMs = pb.expires_at ? Date.parse(pb.expires_at) : Number.MAX_SAFE_INTEGER;
+      if (!Number.isFinite(expMs) || expMs > Date.now() + 15_000) {
+        playbackByServerId.set(String(pb.server_id), pb);
+      }
+    }
+    const bestPlaybackByChannelId = new Map<string, any>();
+    for (const src of managedSources ?? []) {
+      const chId = String(src.channel_id);
+      if (bestPlaybackByChannelId.has(chId) || src.needs_refresh === true) continue;
+      const pb = playbackByServerId.get(String(src.id));
+      if (pb) bestPlaybackByChannelId.set(chId, pb);
+    }
+    const managedByKey = new Map<string, any>();
+    const managedByName = new Map<string, any>();
+    for (const m of managedBundleChannels ?? []) {
+      if (m.channel_key) managedByKey.set(String(m.channel_key).toLowerCase(), m);
+      if (m.name) managedByName.set(String(m.name).trim().toLowerCase(), m);
+    }
+
+    const enrichedChannels = (channels ?? []).map((ch: any) => {
+      const keyMatch = ch.tvg_id ? managedByKey.get(String(ch.tvg_id).trim().toLowerCase()) : null;
+      const nameMatch = managedByName.get(String(ch.channel_name ?? "").trim().toLowerCase());
+      const managed = keyMatch ?? nameMatch;
+      const pb = managed ? bestPlaybackByChannelId.get(String(managed.id)) : null;
+      const hdrs = (pb?.headers_json && typeof pb.headers_json === "object") ? pb.headers_json : {};
+      return {
+        ...ch,
+        stream_url: pb?.resolved_url || ch.stream_url,
+        audio_stream_url: pb?.resolved_audio_url || ch.audio_stream_url || "",
+        stream_format: pb?.stream_format || ch.stream_format,
+        player_type: pb?.player_type || ch.player_type,
+        referer: String(hdrs["Referer"] ?? ch.referer ?? ""),
+        user_agent: String(hdrs["User-Agent"] ?? ch.user_agent ?? ""),
+        headers_json: hdrs,
+      };
+    });
+
+    const distinctCats = Array.from(
+      new Set(
+        (categoryRows ?? [])
+          .map((r: any) => String(r?.category ?? "").trim())
+          .filter((c: string) => c.length > 0)
+      )
+    ).sort((a, b) => a.localeCompare(b));
+
+    const totalCount = typeof count === "number" ? count : enrichedChannels.length;
+    const hasMore = offset + enrichedChannels.length < totalCount;
+
+    return jsonResponse({
+      playlist,
+      channels: enrichedChannels,
+      categories: distinctCats,
+      totalCount,
+      hasMore,
+    });
+  }
+
+  if (action === "get_resolved_channel_playback" || action === "refresh_channel_playback") {
+    let requestedBy = "guest";
+    if (req.headers.get("x-beyond-user-token")?.trim()) {
+      const verifiedOpt = await authenticateRequest(req).catch(() => null);
+      if (verifiedOpt?.userId) requestedBy = verifiedOpt.userId;
+    }
+    const forceRefresh = action === "refresh_channel_playback" || body?.forceRefresh === true;
+    const resolved = await resolveChannelStreamWithFallback(supabase, {
+      channelId: body?.channelId ? String(body.channelId).trim() : undefined,
+      channelKey: body?.channelKey ? String(body.channelKey).trim() : undefined,
+      channelName: body?.channelName ? String(body.channelName).trim() : undefined,
+      failedServerId: body?.failedServerId ? String(body.failedServerId).trim() : undefined,
+      failedStreamUrl: body?.failedStreamUrl ? String(body.failedStreamUrl).trim() : undefined,
+      triggerType: forceRefresh ? "USER_RETRY" : "AUTO_RECOVERY",
+      requestedBy,
+      forceRefresh,
+    });
+    if (!resolved.ok) {
+      return jsonResponse({ ok: false, error: "Stream temporarily unavailable" }, 200);
+    }
+    return jsonResponse({
+      ok: true,
+      channelId: resolved.channelId,
+      activeServerId: resolved.activeServerId,
+      playback: resolved.playback,
     });
   }
 
@@ -344,7 +569,10 @@ Deno.serve(async (req) => {
           })
         );
 
-        const cmsChannels = await fetchPublishedChannelsBundle(supabase, globalConfig);
+        const [cmsChannels, publishedPlaylists] = await Promise.all([
+          fetchPublishedChannelsBundle(supabase, globalConfig),
+          fetchPublishedPlaylists(supabase),
+        ]);
 
         return jsonResponse({
           detectedCountryCode: validDetectedCountry,
@@ -354,7 +582,7 @@ Deno.serve(async (req) => {
           featurePermissions: featurePerms ?? [],
           plans: plans ?? [],
           regionalPricing: regionalPricing ?? [],
-          globalConfig: globalConfig ?? null,
+          globalConfig: sanitizeGlobalConfigForClient(globalConfig),
           versionPolicy: versionPolicy ?? null,
           announcements: activeAnnouncements,
           referralConfig: referralConfig ?? [],
@@ -365,6 +593,7 @@ Deno.serve(async (req) => {
           follows: follows ?? [],
           notificationHistory: notifHistory ?? [],
           cardProviders: cardProviders ?? [],
+          playlists: publishedPlaylists,
           ...cmsChannels,
         });
       }

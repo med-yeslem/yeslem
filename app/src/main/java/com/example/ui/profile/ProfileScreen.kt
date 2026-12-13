@@ -140,6 +140,7 @@ fun ProfileScreen(
     bookmarks: List<MediaItem> = emptyList(),
     onBack: () -> Unit,
     onSignInClick: () -> Unit = {},
+    onAppleSignInClick: () -> Unit = {},
     onSignOutClick: () -> Unit = {},
     onBookmarkClick: (MediaItem) -> Unit = {},
     @Suppress("UNUSED_PARAMETER") onOpenFmhy: () -> Unit = {},
@@ -275,8 +276,9 @@ fun ProfileScreen(
                         ?: currentUser.displayName
                         ?: strings.memberFallbackName
                     val handleLabel = ownProfile?.handle?.takeIf { it.isNotBlank() }?.let { "@$it" }
-                        ?: currentUser.email
-                        ?: strings.signInWithGoogle
+                        ?: currentUser.email?.takeIf { it.isNotBlank() }
+                        ?: currentUser.displayName?.takeIf { it.isNotBlank() }
+                        ?: strings.memberFallbackName
                     val avatarModel = ownProfile?.avatarUri?.takeIf { it.isNotBlank() }
                         ?: currentUser.photoUrl?.toString()
 
@@ -401,6 +403,38 @@ fun ProfileScreen(
                             Spacer(modifier = Modifier.width(12.dp))
                             Text(
                                 text = strings.signInWithGoogle,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.5.sp
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Button(
+                            onClick = onAppleSignInClick,
+                            enabled = !isSigningIn,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF0A0A0A),
+                                contentColor = Color.White,
+                                disabledContainerColor = Color(0xFF0A0A0A).copy(alpha = 0.7f),
+                                disabledContentColor = Color.White.copy(alpha = 0.6f)
+                            ),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("sign_in_with_apple_button")
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_apple_logo),
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .testTag("apple_sign_in_logo")
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                text = strings.signInWithApple,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 14.5.sp
                             )

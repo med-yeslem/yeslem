@@ -9,6 +9,7 @@ import android.location.Geocoder
 import android.location.Location
 import android.location.LocationManager
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.telephony.TelephonyManager
 import android.util.Base64
 import androidx.core.content.ContextCompat
@@ -41,6 +42,9 @@ class BeyondBusinessRepository(
     private val _installedPatchVersion = MutableStateFlow(prefs.getInt(KEY_INSTALLED_PATCH_VERSION, 0))
     val installedPatchVersion: StateFlow<Int> = _installedPatchVersion.asStateFlow()
 
+    private val _userWebsiteFgCode = MutableStateFlow(prefs.getString(KEY_USER_WEBSITE_FG_CODE, "").orEmpty())
+    val userWebsiteFgCode: StateFlow<String> = _userWebsiteFgCode.asStateFlow()
+
     private val _state = MutableStateFlow(loadInitialSnapshotState())
     val state: StateFlow<BeyondBootstrapState> = _state.asStateFlow()
 
@@ -56,7 +60,9 @@ class BeyondBusinessRepository(
         val cachedAppIconUrl = prefs.getString(KEY_APP_ICON_URL, "").orEmpty()
         val cachedStoreLinks = readCachedStoreLinks(prefs)
         val cachedPatch = readCachedChannelsPatch(prefs)
+        val cachedWebsiteIntegration = readCachedWebsiteIntegration(prefs)
         val cachedCmsChannels = readCachedCmsChannelsState(prefs)
+        val cachedPublicPlaylists = readCachedPublicPlaylists(prefs)
         return BeyondBootstrapState(
             globalConfig = GlobalAppConfig(
                 paymentMethods = mergeCachedBankLogos(LocalBankMethodConfig.defaultMauritanianMethods()),
@@ -64,13 +70,18 @@ class BeyondBusinessRepository(
                 addonsConfig = cachedAddons,
                 appIconUrl = cachedAppIconUrl,
                 storeLinksConfig = cachedStoreLinks,
-                channelsPatchConfig = cachedPatch
+                channelsPatchConfig = cachedPatch,
+                websiteIntegrationConfig = cachedWebsiteIntegration
             ),
             notificationPreferences = cachedNotificationPreferences(context),
             follows = cachedFollows(context),
-            cmsChannelsState = cachedCmsChannels
+            cmsChannelsState = cachedCmsChannels,
+            publicPlaylists = cachedPublicPlaylists
         )
     }
+
+    val businessClient: SupabaseBusinessClient
+        get() = client
 
     val isBackendConfigured: Boolean
         get() = client.isConfigured()
@@ -346,6 +357,12 @@ class BeyondBusinessRepository(
         } else {
             readCachedChannelsPatch(prefs)
         }
+        val resolvedWebsiteCfg = if (globalConfigJson?.optJSONObject("website_integration_config") != null) {
+            persistWebsiteIntegrationSnapshot(prefs, rawGlobalCfg.websiteIntegrationConfig)
+            rawGlobalCfg.websiteIntegrationConfig
+        } else {
+            readCachedWebsiteIntegration(prefs)
+        }
         val paymentWithinOptimistic = (System.currentTimeMillis() - lastLocalPaymentSaveAtMs) < 10_000L
         val resolvedMethods = if (paymentWithinOptimistic) {
             _state.value.globalConfig.paymentMethods.ifEmpty { mergeCachedBankLogos(rawGlobalCfg.paymentMethods) }
@@ -358,7 +375,8 @@ class BeyondBusinessRepository(
             addonsConfig = resolvedAddonsCfg,
             appIconUrl = resolvedAppIcon,
             storeLinksConfig = resolvedStoreLinks,
-            channelsPatchConfig = resolvedPatchCfg
+            channelsPatchConfig = resolvedPatchCfg,
+            websiteIntegrationConfig = resolvedWebsiteCfg
         )
         val versionPolicy = SupabaseBusinessClient.parseVersionPolicy(json.optJSONObject("versionPolicy"))
         val featurePermissions = SupabaseBusinessClient.parseFeaturePermissions(json.optJSONArray("featurePermissions"))
@@ -409,6 +427,14 @@ class BeyondBusinessRepository(
             readCachedCmsChannelsState(prefs)
         }
 
+        val publicPlaylists = if (json.has("playlists")) {
+            PlaylistJsonMapper.parsePlaylistList(json.optJSONArray("playlists")).also {
+                persistPublicPlaylistsSnapshot(prefs, it)
+            }
+        } else {
+            readCachedPublicPlaylists(prefs)
+        }
+
         if (!isSignedIn) {
             return _state.value.copy(
                 isLoading = false,
@@ -428,6 +454,7 @@ class BeyondBusinessRepository(
                 cardProviders = cardProviders,
                 featurePermissions = featurePermissions,
                 cmsChannelsState = cmsChannelsState,
+                publicPlaylists = publicPlaylists,
                 lastError = null
             )
         }
@@ -493,6 +520,7 @@ class BeyondBusinessRepository(
             cardProviders = cardProviders,
             featurePermissions = featurePermissions,
             cmsChannelsState = cmsChannelsState,
+            publicPlaylists = publicPlaylists,
             lastError = null
         )
     }
@@ -565,6 +593,41 @@ class BeyondBusinessRepository(
 
     suspend fun encodeAppIconUriToBase64(uri: Uri): Result<String> =
         encodeImageUriToBase64JpegInternal(uri = uri, maxDim = 192, quality = 80, maxBytes = 150_000)
+
+    suspend fun encodePlaylistLogoUriToBase64(uri: Uri): Result<String> =
+        encodeImageUriToBase64JpegInternal(uri = uri, maxDim = 640, quality = 84, maxBytes = 1_500_000)
+
+    suspend fun readPlaylistFileFromUri(uri: Uri): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            var resolvedName = "playlist.m3u"
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val candidate = cursor.getString(idx)?.trim()
+                        if (!candidate.isNullOrBlank()) resolvedName = candidate
+                    }
+                }
+            }
+            val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                stream.readBytes()
+            } ?: throw IllegalStateException("Unable to open selected playlist file")
+            if (bytes.isEmpty()) throw IllegalStateException("Selected playlist file is empty")
+            if (bytes.size > 5 * 1024 * 1024) {
+                throw IllegalStateException("Playlist file exceeds 5 MB limit")
+            }
+            val text = bytes.toString(Charsets.UTF_8)
+            val lowerName = resolvedName.lowercase(Locale.US)
+            val looksLikeM3u = lowerName.endsWith(".m3u") ||
+                lowerName.endsWith(".m3u8") ||
+                text.contains("#EXTM3U", ignoreCase = true) ||
+                text.contains("#EXTINF", ignoreCase = true)
+            if (!looksLikeM3u) {
+                throw IllegalStateException("Please select a valid .m3u or .m3u8 playlist file")
+            }
+            resolvedName to text
+        }
+    }
 
     private suspend fun encodeImageUriToBase64JpegInternal(
         uri: Uri,
@@ -1109,14 +1172,107 @@ class BeyondBusinessRepository(
             put("addons_config", SupabaseBusinessClient.serializeAddonsConfig(cfg.addonsConfig))
             put("app_icon_url", cfg.appIconUrl.trim())
             put("store_links_config", SupabaseBusinessClient.serializeStoreLinksConfig(cfg.storeLinksConfig))
+            put("native_live_enabled", cfg.websiteIntegrationConfig.nativeLiveTvEnabled)
+            put("website_integration_config", SupabaseBusinessClient.serializeWebsiteIntegrationConfig(cfg.websiteIntegrationConfig))
         }).map { json ->
             json.optJSONObject("globalConfig")?.let { updatedObj ->
                 val parsed = SupabaseBusinessClient.parseGlobalConfig(updatedObj)
+                persistWebsiteIntegrationSnapshot(prefs, parsed.websiteIntegrationConfig)
                 _state.value = _state.value.copy(
                     globalConfig = parsed.copy(paymentMethods = mergeCachedBankLogos(parsed.paymentMethods))
                 )
             }
         }
+    }
+
+    fun saveUserWebsiteFgCode(code: String) {
+        val clean = code.trim()
+        _userWebsiteFgCode.value = clean
+        prefs.edit().putString(KEY_USER_WEBSITE_FG_CODE, clean).apply()
+    }
+
+    fun clearUserWebsiteFgCode() {
+        _userWebsiteFgCode.value = ""
+        prefs.edit().remove(KEY_USER_WEBSITE_FG_CODE).apply()
+    }
+
+    suspend fun adminFetchWebsiteIntegrationConfig(): Result<WebsiteIntegrationConfig> {
+        if (!client.isConfigured()) {
+            return Result.success(_state.value.globalConfig.websiteIntegrationConfig)
+        }
+        return client.invokeAdminApi("get_website_integration").map { json ->
+            val nativeLive = json.optBoolean("native_live_enabled", true)
+            val parsed = SupabaseBusinessClient.parseWebsiteIntegrationConfig(
+                json.optJSONObject("website_integration_config"),
+                nativeLiveFallback = nativeLive
+            )
+            persistWebsiteIntegrationSnapshot(prefs, parsed)
+            _state.value = _state.value.copy(
+                globalConfig = _state.value.globalConfig.copy(websiteIntegrationConfig = parsed)
+            )
+            parsed
+        }
+    }
+
+    suspend fun adminSaveWebsiteIntegration(cfg: WebsiteIntegrationConfig): Result<WebsiteIntegrationConfig> {
+        val sanitizedLocal = cfg.copy(
+            websiteUrl = cfg.websiteUrl.trim(),
+            displayName = cfg.displayName.trim(),
+            logoUrl = cfg.logoUrl.trim(),
+            fgCode = cfg.fgCode.trim()
+        )
+        if (!client.isConfigured()) {
+            persistWebsiteIntegrationSnapshot(prefs, sanitizedLocal)
+            _state.value = _state.value.copy(
+                globalConfig = _state.value.globalConfig.copy(websiteIntegrationConfig = sanitizedLocal)
+            )
+            return Result.success(sanitizedLocal)
+        }
+        val payload = JSONObject().apply {
+            put("website_integration_config", SupabaseBusinessClient.serializeWebsiteIntegrationConfig(sanitizedLocal))
+        }
+        return client.invokeAdminApi("update_website_integration", payload).map { json ->
+            val serverCfg = json.optJSONObject("website_integration_config")?.let {
+                SupabaseBusinessClient.parseWebsiteIntegrationConfig(it, sanitizedLocal.nativeLiveTvEnabled)
+            } ?: sanitizedLocal
+            persistWebsiteIntegrationSnapshot(prefs, serverCfg)
+            _state.value = _state.value.copy(
+                globalConfig = _state.value.globalConfig.copy(websiteIntegrationConfig = serverCfg)
+            )
+            serverCfg
+        }
+    }
+
+    suspend fun adminDeleteWebsiteIntegration(preserveNativeLive: Boolean = true): Result<WebsiteIntegrationConfig> {
+        val cleared = WebsiteIntegrationConfig(
+            enabled = false,
+            nativeLiveTvEnabled = preserveNativeLive
+        )
+        if (!client.isConfigured()) {
+            persistWebsiteIntegrationSnapshot(prefs, cleared)
+            _state.value = _state.value.copy(
+                globalConfig = _state.value.globalConfig.copy(websiteIntegrationConfig = cleared)
+            )
+            return Result.success(cleared)
+        }
+        val payload = JSONObject().apply { put("preserveNativeLive", preserveNativeLive) }
+        return client.invokeAdminApi("delete_website_integration", payload).map { json ->
+            val serverCfg = json.optJSONObject("website_integration_config")?.let {
+                SupabaseBusinessClient.parseWebsiteIntegrationConfig(it, preserveNativeLive)
+            } ?: cleared
+            persistWebsiteIntegrationSnapshot(prefs, serverCfg)
+            _state.value = _state.value.copy(
+                globalConfig = _state.value.globalConfig.copy(websiteIntegrationConfig = serverCfg)
+            )
+            serverCfg
+        }
+    }
+
+    suspend fun adminUploadWebsiteLogo(
+        uri: Uri,
+        fileName: String = "website_logo.jpg"
+    ): Result<PlaylistUploadAssetResult> {
+        return adminUploadPlaylistLogo(uri = uri, fileName = fileName, assetType = "website_logo")
     }
 
     suspend fun adminUpdateChannelsAndPatch(
@@ -1500,6 +1656,144 @@ class BeyondBusinessRepository(
         }
     }
 
+    suspend fun adminListPlaylists(): Result<List<ManagedPlaylist>> {
+        return client.invokeAdminApi("admin_list_playlists").map { json ->
+            PlaylistJsonMapper.parsePlaylistList(json.optJSONArray("playlists"))
+        }
+    }
+
+    suspend fun adminGetPlaylistDetail(playlistId: String): Result<PlaylistAdminDetail> {
+        val payload = JSONObject().apply { put("playlistId", playlistId) }
+        return client.invokeAdminApi("admin_get_playlist_detail", payload).map { json ->
+            val plObj = json.optJSONObject("playlist")
+                ?: throw IllegalStateException("Playlist response missing")
+            val channels = PlaylistJsonMapper.parsePlaylistChannelList(json.optJSONArray("channels"))
+            PlaylistAdminDetail(
+                playlist = PlaylistJsonMapper.parsePlaylist(plObj),
+                channels = channels
+            )
+        }
+    }
+
+    suspend fun adminUploadPlaylistLogo(
+        uri: Uri,
+        fileName: String = "logo.jpg",
+        assetType: String = "logo"
+    ): Result<PlaylistUploadAssetResult> {
+        val b64 = encodePlaylistLogoUriToBase64(uri).getOrElse { return Result.failure(it) }
+        val payload = JSONObject().apply {
+            put("assetType", assetType)
+            put("fileName", fileName)
+            put("base64Data", b64)
+        }
+        return client.invokeAdminApi("admin_upload_playlist_asset", payload).map { json ->
+            PlaylistUploadAssetResult(
+                assetType = json.optString("assetType", assetType).ifBlank { assetType },
+                publicUrl = json.optString("publicUrl", "").trim(),
+                storagePath = json.optString("storagePath", "").trim()
+            )
+        }
+    }
+
+    suspend fun adminUploadPlaylistM3uFile(rawContent: String, fileName: String): Result<PlaylistUploadAssetResult> {
+        val payload = JSONObject().apply {
+            put("assetType", "m3u")
+            put("fileName", fileName.ifBlank { "playlist.m3u" })
+            put("rawContent", rawContent)
+        }
+        return client.invokeAdminApi("admin_upload_playlist_asset", payload).map { json ->
+            PlaylistUploadAssetResult(
+                assetType = "m3u",
+                publicUrl = "",
+                storagePath = json.optString("storagePath", "").trim()
+            )
+        }
+    }
+
+    suspend fun adminSavePlaylist(
+        id: String?,
+        name: String,
+        description: String,
+        logoUrl: String,
+        category: String,
+        isActive: Boolean,
+        isPublished: Boolean,
+        sourceFileUrl: String,
+        relayBaseUrl: String,
+        channels: List<ManagedPlaylistChannel>?
+    ): Result<ManagedPlaylist> {
+        val payload = PlaylistJsonMapper.serializeSavePlaylistPayload(
+            id = id,
+            name = name,
+            description = description,
+            logoUrl = logoUrl,
+            category = category,
+            isActive = isActive,
+            isPublished = isPublished,
+            sourceFileUrl = sourceFileUrl,
+            relayBaseUrl = relayBaseUrl,
+            channels = channels
+        )
+        return client.invokeAdminApi("admin_save_playlist", payload).map { json ->
+            val plObj = json.optJSONObject("playlist")
+                ?: throw IllegalStateException("Saved playlist missing from server response")
+            PlaylistJsonMapper.parsePlaylist(plObj)
+        }
+    }
+
+    suspend fun adminTogglePlaylistState(
+        playlistId: String,
+        isActive: Boolean? = null,
+        isPublished: Boolean? = null
+    ): Result<ManagedPlaylist> {
+        val payload = JSONObject().apply {
+            put("playlistId", playlistId)
+            if (isActive != null) put("isActive", isActive)
+            if (isPublished != null) put("isPublished", isPublished)
+        }
+        return client.invokeAdminApi("admin_toggle_playlist_state", payload).map { json ->
+            val plObj = json.optJSONObject("playlist")
+                ?: throw IllegalStateException("Updated playlist missing from server response")
+            PlaylistJsonMapper.parsePlaylist(plObj)
+        }
+    }
+
+    suspend fun adminDeletePlaylist(playlistId: String): Result<Unit> {
+        val payload = JSONObject().apply { put("playlistId", playlistId) }
+        return client.invokeAdminApi("admin_delete_playlist", payload).map { }
+    }
+
+    suspend fun fetchPublicPlaylistChannelsPage(
+        playlistId: String,
+        query: String = "",
+        category: String = "",
+        limit: Int = 50,
+        offset: Int = 0
+    ): Result<PlaylistChannelsPage> {
+        val payload = JSONObject().apply {
+            put("playlistId", playlistId)
+            if (query.isNotBlank()) put("query", query.trim())
+            if (category.isNotBlank() && !category.equals("ALL", ignoreCase = true)) {
+                put("category", category.trim())
+            }
+            put("limit", limit.coerceIn(1, 100))
+            put("offset", offset.coerceAtLeast(0))
+        }
+        val res = client.invokeClientApi("get_playlist_channels", payload, requireUserToken = false)
+            .map { json -> PlaylistJsonMapper.parsePlaylistChannelsPage(json) }
+
+        if (res.isSuccess && query.isBlank() && (category.isBlank() || category.equals("ALL", ignoreCase = true)) && offset == 0) {
+            res.getOrNull()?.let { page ->
+                persistPlaylistFirstPageCache(prefs, playlistId, page)
+            }
+        }
+        if (res.isFailure && query.isBlank() && (category.isBlank() || category.equals("ALL", ignoreCase = true)) && offset == 0) {
+            val cached = readCachedPlaylistFirstPage(prefs, playlistId)
+            if (cached != null) return Result.success(cached)
+        }
+        return res
+    }
+
     companion object {
         private const val PREFS_NAME = "beyond_business_snapshot"
         private const val KEY_NOTIF_PREFS_JSON = "cached_notification_prefs_json"
@@ -1512,6 +1806,66 @@ class BeyondBusinessRepository(
         private const val KEY_INSTALLED_PATCH_VERSION = "installed_patch_version"
         private const val KEY_ACCOUNT_CREATED_AT = "cached_account_created_at"
         private const val KEY_CMS_CHANNELS_JSON = "cached_cms_channels_json"
+        private const val KEY_PUBLIC_PLAYLISTS_JSON = "cached_public_playlists_json"
+        private const val KEY_PLAYLIST_PAGE_CACHE_PREFIX = "cached_playlist_page_"
+        private const val KEY_WEBSITE_INTEGRATION_JSON = "cached_website_integration_json"
+        private const val KEY_USER_WEBSITE_FG_CODE = "user_website_fg_code"
+
+        internal fun persistWebsiteIntegrationSnapshot(
+            prefs: android.content.SharedPreferences,
+            cfg: WebsiteIntegrationConfig
+        ) {
+            prefs.edit()
+                .putString(KEY_WEBSITE_INTEGRATION_JSON, SupabaseBusinessClient.serializeWebsiteIntegrationConfig(cfg).toString())
+                .apply()
+        }
+
+        internal fun readCachedWebsiteIntegration(
+            prefs: android.content.SharedPreferences
+        ): WebsiteIntegrationConfig {
+            val raw = prefs.getString(KEY_WEBSITE_INTEGRATION_JSON, null)
+            if (raw.isNullOrBlank()) return WebsiteIntegrationConfig()
+            return runCatching {
+                SupabaseBusinessClient.parseWebsiteIntegrationConfig(JSONObject(raw))
+            }.getOrDefault(WebsiteIntegrationConfig())
+        }
+
+        internal fun persistPublicPlaylistsSnapshot(
+            prefs: android.content.SharedPreferences,
+            playlists: List<ManagedPlaylist>
+        ) {
+            prefs.edit()
+                .putString(KEY_PUBLIC_PLAYLISTS_JSON, PlaylistJsonMapper.serializePlaylistList(playlists).toString())
+                .apply()
+        }
+
+        internal fun readCachedPublicPlaylists(
+            prefs: android.content.SharedPreferences
+        ): List<ManagedPlaylist> {
+            val raw = prefs.getString(KEY_PUBLIC_PLAYLISTS_JSON, null)
+            if (raw.isNullOrBlank()) return emptyList()
+            return runCatching { PlaylistJsonMapper.parsePlaylistList(JSONArray(raw)) }
+                .getOrDefault(emptyList())
+        }
+
+        internal fun persistPlaylistFirstPageCache(
+            prefs: android.content.SharedPreferences,
+            playlistId: String,
+            page: PlaylistChannelsPage
+        ) {
+            prefs.edit()
+                .putString("${KEY_PLAYLIST_PAGE_CACHE_PREFIX}$playlistId", PlaylistJsonMapper.serializePlaylistChannelsPage(page).toString())
+                .apply()
+        }
+
+        internal fun readCachedPlaylistFirstPage(
+            prefs: android.content.SharedPreferences,
+            playlistId: String
+        ): PlaylistChannelsPage? {
+            val raw = prefs.getString("${KEY_PLAYLIST_PAGE_CACHE_PREFIX}$playlistId", null)
+            if (raw.isNullOrBlank()) return null
+            return runCatching { PlaylistJsonMapper.parsePlaylistChannelsPage(JSONObject(raw)) }.getOrNull()
+        }
 
         internal fun persistCmsChannelsSnapshot(
             prefs: android.content.SharedPreferences,

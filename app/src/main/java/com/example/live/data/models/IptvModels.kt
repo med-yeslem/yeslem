@@ -46,7 +46,8 @@ data class LiveChannel(
     val userAgent: String? = null,
     val referer: String? = null,
     val headers: Map<String, String> = emptyMap(),
-    val lastWatchedAtMs: Long = 0L
+    val lastWatchedAtMs: Long = 0L,
+    val playerType: String = "NATIVE" // NATIVE (Media3) or WEB (in-app web player)
 ) {
     val isPlayableInApp: Boolean
         get() = playbackStatus != "UNSUPPORTED" &&

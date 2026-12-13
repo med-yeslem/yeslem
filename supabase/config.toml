@@ -37,3 +37,6 @@ verify_jwt = false
 
 [functions.beyond-ai-api]
 verify_jwt = false
+
+[functions.resolve-stream]
+verify_jwt = false

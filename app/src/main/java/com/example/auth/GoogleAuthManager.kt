@@ -20,8 +20,10 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.auth.OAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.tasks.await
@@ -190,6 +192,60 @@ class GoogleAuthManager(
                 e.message ?: "Google Sign-In failed"
             }
             Result.failure(Exception(errMsg, e))
+        }
+    }
+
+    suspend fun signInWithApple(): Result<FirebaseUser> {
+        val firebaseAuth = auth
+            ?: return Result.failure(
+                IllegalStateException("Firebase is not initialized. Please rebuild the app with google-services.json.")
+            )
+        val activity = context.findActivity()
+            ?: return Result.failure(
+                IllegalStateException("Unable to launch Apple Sign-In from this screen context.")
+            )
+
+        return try {
+            val provider = OAuthProvider.newBuilder("apple.com")
+                .setScopes(listOf("email", "name"))
+                .build()
+
+            val pending = firebaseAuth.pendingAuthResult
+            val authResult = if (pending != null) {
+                pending.await()
+            } else {
+                firebaseAuth.startActivityForSignInWithProvider(activity, provider).await()
+            }
+            val user = authResult.user
+            if (user != null) {
+                Result.success(user)
+            } else {
+                Result.failure(Exception("Apple Sign-In completed without a user profile."))
+            }
+        } catch (e: FirebaseAuthException) {
+            Log.w("Auth", "Apple Sign-In FirebaseAuthException (${e.errorCode}): ${e.message}", e)
+            val code = e.errorCode.orEmpty().uppercase()
+            val friendly = when {
+                code.contains("OPERATION_NOT_ALLOWED") ||
+                    e.message?.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) == true ||
+                    e.message?.contains("not enabled", ignoreCase = true) == true -> {
+                    "Enable Apple Sign-In in Firebase Console (Authentication -> Sign-in method -> Apple) with your Apple Services ID and key."
+                }
+                code.contains("CANCELED") ||
+                    e.message?.contains("canceled", ignoreCase = true) == true -> {
+                    "Apple Sign-In cancelled."
+                }
+                else -> e.message ?: "Apple Sign-In failed"
+            }
+            Result.failure(Exception(friendly, e))
+        } catch (e: Exception) {
+            Log.e("Auth", "Apple Sign-In failed", e)
+            val msg = if (e.message?.contains("canceled", ignoreCase = true) == true) {
+                "Apple Sign-In cancelled."
+            } else {
+                e.message ?: "Apple Sign-In failed"
+            }
+            Result.failure(Exception(msg, e))
         }
     }
 

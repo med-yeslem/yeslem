@@ -10,7 +10,9 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.DownloadedMediaEntity
 import com.example.data.model.MediaItem
 import com.example.data.model.MediaType
+import com.example.data.model.StudioBrand
 import com.example.data.repository.MediaRepository
+import com.example.data.repository.StudioCatalogRepository
 import com.example.data.stremio.model.AddonCatalogFeed
 import com.example.data.stremio.model.StremioMetaDetail
 import com.example.data.stremio.model.StremioStream
@@ -188,6 +190,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val database = AppDatabase.getInstance(application)
     val repository = MediaRepository(database, application.applicationContext)
+    val studioCatalogRepository = StudioCatalogRepository(apiClient = repository.apiClient)
     val googleAuthManager = GoogleAuthManager(application.applicationContext)
     val preferencesStore = UserPreferencesStore(application.applicationContext)
     val socialRepository = SocialProfileRepository(application.applicationContext)
@@ -385,6 +388,17 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val _isAddonsOpen = MutableStateFlow(false)
     val isAddonsOpen: StateFlow<Boolean> = _isAddonsOpen.asStateFlow()
 
+    private val _selectedStudioBrand = MutableStateFlow<StudioBrand?>(null)
+    val selectedStudioBrand: StateFlow<StudioBrand?> = _selectedStudioBrand.asStateFlow()
+
+    private val _studioCatalogItems = MutableStateFlow<List<MediaItem>>(emptyList())
+    val studioCatalogItems: StateFlow<List<MediaItem>> = _studioCatalogItems.asStateFlow()
+
+    private val _isLoadingStudioCatalog = MutableStateFlow(false)
+    val isLoadingStudioCatalog: StateFlow<Boolean> = _isLoadingStudioCatalog.asStateFlow()
+
+    val studioCounts: StateFlow<Map<String, Int>> = studioCatalogRepository.detectedCounts
+
     init {
         launchSafely(Dispatchers.IO) {
             ReleaseReminderStore.loadIfNeeded(application.applicationContext)
@@ -406,6 +420,16 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         launchSafely(Dispatchers.IO) {
             heroSpotlightItems.collect { spotlight ->
                 persistWidgetCatalogSnapshot(spotlight)
+            }
+        }
+        launchSafely(Dispatchers.IO) {
+            combine(addonFeeds, greatMovies, continueWatching) { feeds, movies, cw ->
+                (feeds.flatMap { it.items } + movies + cw).distinctBy { it.imdbId ?: it.id }
+            }.collect { pool ->
+                if (pool.isNotEmpty()) {
+                    studioCatalogRepository.organizeLoadedItemsByBrand(pool)
+                    studioCatalogRepository.warmNetworkIndexesIfNeeded(pool)
+                }
             }
         }
     }
@@ -825,6 +849,53 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         _isAddonsOpen.value = false
     }
 
+    fun openStudioBrand(brand: StudioBrand) {
+        _selectedStudioBrand.value = brand
+        val pool = collectCurrentMediaPool()
+        val cachedAndLocal = studioCatalogRepository.organizeLoadedItemsByBrand(pool)[brand.id].orEmpty()
+        _studioCatalogItems.value = cachedAndLocal
+        loadStudioBrandCatalog(brand = brand, pool = pool, forceRefresh = false)
+    }
+
+    fun refreshSelectedStudioBrand() {
+        val brand = _selectedStudioBrand.value ?: return
+        loadStudioBrandCatalog(brand = brand, pool = collectCurrentMediaPool(), forceRefresh = true)
+    }
+
+    fun dismissStudioBrand() {
+        _selectedStudioBrand.value = null
+        _isLoadingStudioCatalog.value = false
+    }
+
+    private fun collectCurrentMediaPool(): List<MediaItem> {
+        return (addonFeeds.value.flatMap { it.items } + greatMovies.value + continueWatching.value + animeCatalog.value)
+            .distinctBy { it.imdbId ?: it.id }
+    }
+
+    private fun loadStudioBrandCatalog(
+        brand: StudioBrand,
+        pool: List<MediaItem>,
+        forceRefresh: Boolean
+    ) {
+        launchSafely {
+            _isLoadingStudioCatalog.value = true
+            try {
+                val items = studioCatalogRepository.fetchBrandCatalog(
+                    brand = brand,
+                    localPool = pool,
+                    forceRefresh = forceRefresh
+                )
+                if (_selectedStudioBrand.value?.id == brand.id) {
+                    _studioCatalogItems.value = items
+                }
+            } finally {
+                if (_selectedStudioBrand.value?.id == brand.id) {
+                    _isLoadingStudioCatalog.value = false
+                }
+            }
+        }
+    }
+
     fun startDownload(item: MediaItem, streamUrl: String, headers: Map<String, String>? = null) {
         warmUpTorrentLazily()
         repository.downloadManager?.startDownload(item, streamUrl, headers)
@@ -900,6 +971,32 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             _isAuthBusy.value = true
             try {
                 val result = authManager.signInWithGoogle()
+                if (result.isSuccess) {
+                    val signedInUser = result.getOrNull()
+                    _currentUser.value = signedInUser
+                    if (signedInUser != null) {
+                        socialRepository.ensureUserBootstrapped(
+                            user = signedInUser,
+                            favoriteCompetitions = emptySet(),
+                            themeMode = themeMode.value,
+                            appLanguage = appLanguage.value
+                        )
+                    }
+                }
+                onComplete?.invoke(result)
+            } finally {
+                _isAuthBusy.value = false
+            }
+        }
+    }
+
+    fun signInWithApple(activityContext: Context, onComplete: ((Result<FirebaseUser>) -> Unit)? = null) {
+        if (_isAuthBusy.value) return
+        val authManager = GoogleAuthManager(activityContext)
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            try {
+                val result = authManager.signInWithApple()
                 if (result.isSuccess) {
                     val signedInUser = result.getOrNull()
                     _currentUser.value = signedInUser

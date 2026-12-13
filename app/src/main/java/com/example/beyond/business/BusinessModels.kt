@@ -226,6 +226,27 @@ data class AdminPatchRelease(
     }
 }
 
+data class WebsiteIntegrationConfig(
+    val enabled: Boolean = false,
+    val nativeLiveTvEnabled: Boolean = true,
+    val websiteUrl: String = "",
+    val displayName: String = "",
+    val logoUrl: String = "",
+    val fgCode: String = "",
+    val shareFgCodeWithUsers: Boolean = true,
+    val allowUserFgCode: Boolean = false,
+    val adBlockEnabled: Boolean = true,
+    val popupBlockEnabled: Boolean = true,
+    val hasSharedFgCode: Boolean = false,
+    val updatedAt: String = ""
+) {
+    val isLiveSectionVisible: Boolean
+        get() = enabled && websiteUrl.isNotBlank()
+
+    fun effectiveDisplayName(): String =
+        displayName.trim().ifBlank { "Live Portal" }
+}
+
 data class GlobalAppConfig(
     val maintenanceMode: Boolean = false,
     val maintenanceMessage: String = "",
@@ -255,7 +276,8 @@ data class GlobalAppConfig(
     val addonsConfig: List<AdminAddonConfig> = emptyList(),
     val appIconUrl: String = "",
     val storeLinksConfig: StoreLinksConfig = StoreLinksConfig(),
-    val channelsPatchConfig: AdminPatchRelease = AdminPatchRelease()
+    val channelsPatchConfig: AdminPatchRelease = AdminPatchRelease(),
+    val websiteIntegrationConfig: WebsiteIntegrationConfig = WebsiteIntegrationConfig()
 ) {
     fun enabledPaymentMethods(): List<LocalBankMethodConfig> {
         val base = paymentMethods.ifEmpty {
@@ -574,8 +596,43 @@ data class CmsChannelSourceConfig(
     val userAgent: String? = null,
     val headers: Map<String, String> = emptyMap(),
     val priorityOrder: Int = 0,
-    val healthStatus: String = "UNVERIFIED"
-)
+    val healthStatus: String = "UNVERIFIED",
+    val audioUrl: String? = null,
+    val resolvedUrl: String? = null,
+    val resolvedAudioUrl: String? = null,
+    val resolvedHeaders: Map<String, String> = emptyMap(),
+    val resolvedExpiresAtMs: Long = 0L,
+    val isEnabled: Boolean = true,
+    val autoFallbackEnabled: Boolean = true,
+    val lastSuccessAt: String? = null,
+    val lastFailureAt: String? = null,
+    val consecutiveFailures: Int = 0,
+    val needsRefresh: Boolean = false
+) {
+    fun effectiveStreamUrl(nowMs: Long = System.currentTimeMillis()): String {
+        val candidate = resolvedUrl?.trim().orEmpty()
+        val notExpired = resolvedExpiresAtMs <= 0L || resolvedExpiresAtMs > nowMs + 15_000L
+        return if (candidate.isNotBlank() && notExpired && !needsRefresh) candidate else streamUrl
+    }
+
+    fun effectiveAudioUrl(nowMs: Long = System.currentTimeMillis()): String? {
+        val candidate = resolvedAudioUrl?.trim().orEmpty()
+        val notExpired = resolvedExpiresAtMs <= 0L || resolvedExpiresAtMs > nowMs + 15_000L
+        return when {
+            candidate.isNotBlank() && notExpired && !needsRefresh -> candidate
+            !audioUrl.isNullOrBlank() -> audioUrl
+            else -> null
+        }
+    }
+
+    fun effectiveHeaders(): Map<String, String> {
+        if (resolvedHeaders.isEmpty()) return headers
+        return buildMap {
+            putAll(headers)
+            putAll(resolvedHeaders)
+        }
+    }
+}
 
 data class CmsPublishedChannelConfig(
     val id: String,
@@ -629,6 +686,7 @@ data class BeyondBootstrapState(
     val cardProviders: List<CardProviderConfig> = emptyList(),
     val featurePermissions: List<FeaturePermissionRule> = emptyList(),
     val cmsChannelsState: CmsLiveChannelsState = CmsLiveChannelsState(),
+    val publicPlaylists: List<ManagedPlaylist> = emptyList(),
     val lastError: String? = null
 ) {
     fun effectiveCountryCode(): String {

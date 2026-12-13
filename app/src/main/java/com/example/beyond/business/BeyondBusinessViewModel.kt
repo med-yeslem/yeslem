@@ -33,6 +33,7 @@ class BeyondBusinessViewModel(application: Application) : AndroidViewModel(appli
     val repository = BeyondBusinessRepository(application.applicationContext)
     val state: StateFlow<BeyondBootstrapState> = repository.state
     val installedPatchVersion: StateFlow<Int> = repository.installedPatchVersion
+    val userWebsiteFgCode: StateFlow<String> = repository.userWebsiteFgCode
 
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
@@ -104,6 +105,29 @@ class BeyondBusinessViewModel(application: Application) : AndroidViewModel(appli
 
     private val _adminAuditLogs = MutableStateFlow<List<AuditLogEntry>>(emptyList())
     val adminAuditLogs: StateFlow<List<AuditLogEntry>> = _adminAuditLogs.asStateFlow()
+
+    private val _adminPlaylists = MutableStateFlow<List<ManagedPlaylist>>(emptyList())
+    val adminPlaylists: StateFlow<List<ManagedPlaylist>> = _adminPlaylists.asStateFlow()
+
+    private val _selectedAdminPlaylistDetail = MutableStateFlow<PlaylistAdminDetail?>(null)
+    val selectedAdminPlaylistDetail: StateFlow<PlaylistAdminDetail?> = _selectedAdminPlaylistDetail.asStateFlow()
+
+    private val _playlistUploadProgress = MutableStateFlow<String?>(null)
+    val playlistUploadProgress: StateFlow<String?> = _playlistUploadProgress.asStateFlow()
+
+    private val _resolverOverview = MutableStateFlow(com.example.live.data.models.ResolverDashboardOverview())
+    val resolverOverview: StateFlow<com.example.live.data.models.ResolverDashboardOverview> = _resolverOverview.asStateFlow()
+
+    private val _adminWebsiteIntegration = MutableStateFlow(repository.state.value.globalConfig.websiteIntegrationConfig)
+    val adminWebsiteIntegration: StateFlow<WebsiteIntegrationConfig> = _adminWebsiteConfigSafe()
+
+    private fun _adminWebsiteConfigSafe(): StateFlow<WebsiteIntegrationConfig> = _adminWebsiteIntegration.asStateFlow()
+
+    private val _isWebsiteLogoUploading = MutableStateFlow(false)
+    val isWebsiteLogoUploading: StateFlow<Boolean> = _isWebsiteLogoUploading.asStateFlow()
+
+    private val _isResolverBusy = MutableStateFlow(false)
+    val isResolverBusy: StateFlow<Boolean> = _isResolverBusy.asStateFlow()
 
     private var lastUserUid: String? = null
 
@@ -337,6 +361,11 @@ class BeyondBusinessViewModel(application: Application) : AndroidViewModel(appli
                     11 -> repository.adminListRoles().onSuccess { _adminRoles.value = it }
                         .onFailure { _statusMessage.value = it.message }
                     12 -> repository.adminListAuditLogs().onSuccess { _adminAuditLogs.value = it }
+                        .onFailure { _statusMessage.value = it.message }
+                    15 -> repository.adminListPlaylists().onSuccess { _adminPlaylists.value = it }
+                        .onFailure { _statusMessage.value = it.message }
+                    17 -> repository.adminFetchWebsiteIntegrationConfig()
+                        .onSuccess { _adminWebsiteIntegration.value = it }
                         .onFailure { _statusMessage.value = it.message }
                 }
             } finally {
@@ -600,6 +629,110 @@ class BeyondBusinessViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    fun loadWebsiteIntegrationForAdmin() {
+        launchSafely {
+            _isAdminBusy.value = true
+            try {
+                repository.adminFetchWebsiteIntegrationConfig()
+                    .onSuccess { _adminWebsiteIntegration.value = it }
+                    .onFailure { _statusMessage.value = it.message ?: "Failed to load website settings" }
+            } finally {
+                _isAdminBusy.value = false
+            }
+        }
+    }
+
+    fun adminSaveWebsiteIntegration(
+        cfg: WebsiteIntegrationConfig,
+        onDone: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        launchSafely {
+            _isAdminBusy.value = true
+            try {
+                repository.adminSaveWebsiteIntegration(cfg)
+                    .onSuccess { saved ->
+                        _adminWebsiteIntegration.value = saved
+                        val msg = if (saved.enabled) {
+                            "Website Integration saved & active"
+                        } else {
+                            "Website Integration settings saved"
+                        }
+                        _statusMessage.value = msg
+                        repository.refreshBootstrap(isSignedIn = true)
+                        onDone(true, msg)
+                    }
+                    .onFailure { err ->
+                        val msg = err.message ?: "Failed to save Website Integration"
+                        _statusMessage.value = msg
+                        onDone(false, msg)
+                    }
+            } finally {
+                _isAdminBusy.value = false
+            }
+        }
+    }
+
+    fun adminDeleteWebsiteIntegration(
+        preserveNativeLive: Boolean = true,
+        onDone: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        launchSafely {
+            _isAdminBusy.value = true
+            try {
+                repository.adminDeleteWebsiteIntegration(preserveNativeLive)
+                    .onSuccess { cleared ->
+                        _adminWebsiteIntegration.value = cleared
+                        val msg = "Configured website deleted"
+                        _statusMessage.value = msg
+                        repository.refreshBootstrap(isSignedIn = true)
+                        onDone(true, msg)
+                    }
+                    .onFailure { err ->
+                        val msg = err.message ?: "Failed to delete configured website"
+                        _statusMessage.value = msg
+                        onDone(false, msg)
+                    }
+            } finally {
+                _isAdminBusy.value = false
+            }
+        }
+    }
+
+    fun adminUploadWebsiteLogo(
+        uri: Uri,
+        onResult: (String?) -> Unit
+    ) {
+        launchSafely {
+            _isWebsiteLogoUploading.value = true
+            try {
+                repository.adminUploadWebsiteLogo(uri)
+                    .onSuccess { res ->
+                        if (res.publicUrl.isNotBlank()) {
+                            _statusMessage.value = "Website logo uploaded"
+                            onResult(res.publicUrl)
+                        } else {
+                            _statusMessage.value = "Logo upload returned empty URL"
+                            onResult(null)
+                        }
+                    }
+                    .onFailure { err ->
+                        _statusMessage.value = err.message ?: "Logo upload failed"
+                        onResult(null)
+                    }
+            } finally {
+                _isWebsiteLogoUploading.value = false
+            }
+        }
+    }
+
+    fun saveUserWebsiteFgCode(code: String) {
+        repository.saveUserWebsiteFgCode(code)
+    }
+
+    fun clearUserWebsiteFgCode() {
+        repository.clearUserWebsiteFgCode()
+    }
+
     fun adminSaveChannelsAndPatch(
         patch: AdminPatchRelease,
         notifyUsers: Boolean
@@ -685,6 +818,558 @@ class BeyondBusinessViewModel(application: Application) : AndroidViewModel(appli
                 _statusMessage.value = "Staff role removed"
                 loadAdminSection(11)
             }.onFailure { _statusMessage.value = it.message }
+        }
+    }
+
+    // =========================================================================
+    // Centralized Playlist Manager Operations
+    // =========================================================================
+
+    fun adminLoadPlaylists() {
+        launchSafely {
+            _isAdminBusy.value = true
+            try {
+                repository.adminListPlaylists()
+                    .onSuccess { _adminPlaylists.value = it }
+                    .onFailure { _statusMessage.value = it.message }
+            } finally {
+                _isAdminBusy.value = false
+            }
+        }
+    }
+
+    fun adminOpenPlaylistDetail(playlistId: String) {
+        launchSafely {
+            _isAdminBusy.value = true
+            try {
+                repository.adminGetPlaylistDetail(playlistId)
+                    .onSuccess { _selectedAdminPlaylistDetail.value = it }
+                    .onFailure { _statusMessage.value = it.message }
+            } finally {
+                _isAdminBusy.value = false
+            }
+        }
+    }
+
+    fun adminClearSelectedPlaylistDetail() {
+        _selectedAdminPlaylistDetail.value = null
+    }
+
+    fun adminSaveCompletePlaylist(
+        id: String?,
+        name: String,
+        description: String,
+        existingLogoUrl: String,
+        pendingLogoUri: Uri?,
+        category: String,
+        isActive: Boolean,
+        isPublished: Boolean,
+        existingSourceFileUrl: String,
+        pendingM3uFileName: String?,
+        pendingM3uRawContent: String?,
+        relayBaseUrl: String,
+        channels: List<ManagedPlaylistChannel>?,
+        onSaved: (ManagedPlaylist) -> Unit = {}
+    ) {
+        launchSafely {
+            _isAdminBusy.value = true
+            try {
+                var finalLogoUrl = existingLogoUrl.trim()
+                if (pendingLogoUri != null) {
+                    _playlistUploadProgress.value = "Uploading playlist cover logo..."
+                    val upLogo = repository.adminUploadPlaylistLogo(pendingLogoUri)
+                    if (upLogo.isFailure) {
+                        _statusMessage.value = upLogo.exceptionOrNull()?.message ?: "Logo upload failed"
+                        return@launchSafely
+                    }
+                    finalLogoUrl = upLogo.getOrNull()?.publicUrl.orEmpty().ifBlank { finalLogoUrl }
+                }
+
+                var finalSourcePath = existingSourceFileUrl.trim()
+                if (!pendingM3uRawContent.isNullOrBlank()) {
+                    _playlistUploadProgress.value = "Storing M3U source file..."
+                    val upM3u = repository.adminUploadPlaylistM3uFile(
+                        rawContent = pendingM3uRawContent,
+                        fileName = pendingM3uFileName ?: "playlist.m3u"
+                    )
+                    if (upM3u.isFailure) {
+                        _statusMessage.value = upM3u.exceptionOrNull()?.message ?: "Playlist file upload failed"
+                        return@launchSafely
+                    }
+                    finalSourcePath = upM3u.getOrNull()?.storagePath.orEmpty().ifBlank { finalSourcePath }
+                }
+
+                _playlistUploadProgress.value = if (isPublished) {
+                    "Publishing playlist & ${channels?.count { it.isActive } ?: 0} channels..."
+                } else {
+                    "Saving playlist draft..."
+                }
+
+                repository.adminSavePlaylist(
+                    id = id,
+                    name = name,
+                    description = description,
+                    logoUrl = finalLogoUrl,
+                    category = category,
+                    isActive = isActive,
+                    isPublished = isPublished,
+                    sourceFileUrl = finalSourcePath,
+                    relayBaseUrl = relayBaseUrl,
+                    channels = channels
+                ).onSuccess { saved ->
+                    _statusMessage.value = if (saved.isPublished) {
+                        "Published \"${saved.name}\" (${saved.channelCount} channels)"
+                    } else {
+                        "Saved draft \"${saved.name}\""
+                    }
+                    repository.adminListPlaylists().onSuccess { _adminPlaylists.value = it }
+                    repository.refreshBootstrap(isSignedIn = true)
+                    onSaved(saved)
+                }.onFailure { err ->
+                    _statusMessage.value = err.message ?: "Failed to save playlist"
+                }
+            } finally {
+                _playlistUploadProgress.value = null
+                _isAdminBusy.value = false
+            }
+        }
+    }
+
+    fun adminTogglePlaylistState(
+        playlistId: String,
+        isActive: Boolean? = null,
+        isPublished: Boolean? = null
+    ) {
+        launchSafely {
+            _isAdminBusy.value = true
+            try {
+                repository.adminTogglePlaylistState(playlistId, isActive, isPublished)
+                    .onSuccess { updated ->
+                        _adminPlaylists.value = _adminPlaylists.value.map {
+                            if (it.id == updated.id) updated else it
+                        }
+                        _statusMessage.value = "Updated \"${updated.name}\""
+                        repository.refreshBootstrap(isSignedIn = true)
+                    }
+                    .onFailure { _statusMessage.value = it.message }
+            } finally {
+                _isAdminBusy.value = false
+            }
+        }
+    }
+
+    fun adminDeletePlaylist(playlistId: String, playlistName: String) {
+        launchSafely {
+            _isAdminBusy.value = true
+            try {
+                repository.adminDeletePlaylist(playlistId)
+                    .onSuccess {
+                        _adminPlaylists.value = _adminPlaylists.value.filterNot { it.id == playlistId }
+                        if (_selectedAdminPlaylistDetail.value?.playlist?.id == playlistId) {
+                            _selectedAdminPlaylistDetail.value = null
+                        }
+                        _statusMessage.value = "Deleted \"$playlistName\""
+                        repository.refreshBootstrap(isSignedIn = true)
+                    }
+                    .onFailure { _statusMessage.value = it.message }
+            } finally {
+                _isAdminBusy.value = false
+            }
+        }
+    }
+
+    fun adminUploadChannelLogo(uri: Uri, onResult: (Result<String>) -> Unit) {
+        launchSafely {
+            _isAdminBusy.value = true
+            _playlistUploadProgress.value = "Uploading channel logo..."
+            try {
+                val res = repository.adminUploadPlaylistLogo(
+                    uri = uri,
+                    fileName = "channel_logo.jpg",
+                    assetType = "channel_logo"
+                ).map { uploaded ->
+                    uploaded.publicUrl.ifBlank {
+                        throw IllegalStateException("Channel logo URL was empty after upload")
+                    }
+                }
+                res.onSuccess {
+                    _statusMessage.value = "Channel logo uploaded"
+                }.onFailure { err ->
+                    _statusMessage.value = err.message ?: "Channel logo upload failed"
+                }
+                onResult(res)
+            } finally {
+                _playlistUploadProgress.value = null
+                _isAdminBusy.value = false
+            }
+        }
+    }
+
+    // =========================================================================
+    // Beyond Sync / Dynamic Stream Resolver Admin Operations
+    // =========================================================================
+
+    fun loadResolverOverview() {
+        launchSafely {
+            _isResolverBusy.value = true
+            try {
+                repository.businessClient.invokeAdminApi("resolver_get_overview")
+                    .onSuccess { json ->
+                        _resolverOverview.value = com.example.live.data.api.DynamicStreamResolverRepository.parseOverview(
+                            json.optJSONObject("overview")
+                        )
+                    }
+                    .onFailure { _statusMessage.value = it.message ?: "Failed to load resolver status" }
+            } finally {
+                _isResolverBusy.value = false
+            }
+        }
+    }
+
+    fun testResolverServer(serverId: String) {
+        launchSafely {
+            _isResolverBusy.value = true
+            try {
+                repository.businessClient.invokeAdminApi(
+                    "resolver_test_server",
+                    org.json.JSONObject().put("serverId", serverId)
+                ).onSuccess { json ->
+                    val r = json.optJSONObject("result")
+                    val ok = r?.optBoolean("ok", false) == true
+                    _statusMessage.value = if (ok) {
+                        "Server OK · ${r?.optString("streamFormat")} (${r?.optInt("latencyMs")}ms)"
+                    } else {
+                        r?.optString("failureReason").orEmpty().ifBlank { "Server probe failed" }
+                    }
+                }.onFailure { _statusMessage.value = it.message ?: "Server test failed" }
+            } finally {
+                _isResolverBusy.value = false
+            }
+        }
+    }
+
+    fun refreshResolverServer(serverId: String) {
+        launchSafely {
+            _isResolverBusy.value = true
+            try {
+                repository.businessClient.invokeAdminApi(
+                    "resolver_refresh_server",
+                    org.json.JSONObject().put("serverId", serverId)
+                ).onSuccess { json ->
+                    json.optJSONObject("overview")?.let {
+                        _resolverOverview.value = com.example.live.data.api.DynamicStreamResolverRepository.parseOverview(it)
+                    }
+                    val ok = json.optBoolean("ok", false)
+                    val outcome = json.optJSONObject("outcome")
+                    _statusMessage.value = if (ok) {
+                        val fmt = outcome?.optJSONObject("resolvedPlayback")?.optString("stream_format", "HLS")
+                        "Server refreshed ($fmt) & synced to all users"
+                    } else {
+                        outcome?.optString("error").orEmpty().ifBlank { "Server refresh failed" }
+                    }
+                    repository.refreshBootstrap(isSignedIn = true)
+                }.onFailure { _statusMessage.value = it.message ?: "Server refresh failed" }
+            } finally {
+                _isResolverBusy.value = false
+            }
+        }
+    }
+
+    fun refreshAllResolverServers() {
+        launchSafely {
+            _isResolverBusy.value = true
+            try {
+                repository.businessClient.invokeAdminApi("resolver_refresh_all")
+                    .onSuccess { json ->
+                        json.optJSONObject("overview")?.let {
+                            _resolverOverview.value = com.example.live.data.api.DynamicStreamResolverRepository.parseOverview(it)
+                        }
+                        val total = json.optInt("total", 0)
+                        val succeeded = json.optInt("succeeded", 0)
+                        val failed = json.optInt("failed", 0)
+                        _statusMessage.value = "Checked $total servers: $succeeded working, $failed unreachable"
+                        repository.refreshBootstrap(isSignedIn = true)
+                    }
+                    .onFailure { _statusMessage.value = it.message ?: "Bulk refresh failed" }
+            } finally {
+                _isResolverBusy.value = false
+            }
+        }
+    }
+
+    fun updateResolverServerConfig(
+        serverId: String,
+        priorityOrder: Int? = null,
+        isEnabled: Boolean? = null,
+        autoFallbackEnabled: Boolean? = null
+    ) {
+        launchSafely {
+            _isResolverBusy.value = true
+            try {
+                val payload = org.json.JSONObject().put("serverId", serverId).apply {
+                    if (priorityOrder != null) put("priorityOrder", priorityOrder)
+                    if (isEnabled != null) put("isEnabled", isEnabled)
+                    if (autoFallbackEnabled != null) put("autoFallbackEnabled", autoFallbackEnabled)
+                }
+                repository.businessClient.invokeAdminApi("resolver_update_server_config", payload)
+                    .onSuccess { json ->
+                        json.optJSONObject("overview")?.let {
+                            _resolverOverview.value = com.example.live.data.api.DynamicStreamResolverRepository.parseOverview(it)
+                        }
+                        repository.refreshBootstrap(isSignedIn = true)
+                    }
+                    .onFailure { _statusMessage.value = it.message ?: "Failed to update server config" }
+            } finally {
+                _isResolverBusy.value = false
+            }
+        }
+    }
+
+    fun saveResolverChannelWithPages(
+        channelId: String? = null,
+        name: String,
+        logoUrl: String = "",
+        categoryName: String = "Live",
+        servers: List<com.example.live.data.models.ResolverServerPageInput>,
+        playlistId: String? = null,
+        playlistName: String? = null,
+        onDone: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        launchSafely {
+            _isResolverBusy.value = true
+            try {
+                val cleanName = name.trim()
+                val validServers = servers.filter { it.pageUrl.trim().isNotBlank() }
+                if (cleanName.isBlank() || validServers.isEmpty()) {
+                    onDone(false, "Channel name and at least 1 website URL are required")
+                    return@launchSafely
+                }
+                val payload = org.json.JSONObject().apply {
+                    if (!channelId.isNullOrBlank()) put("channelId", channelId)
+                    put("name", cleanName)
+                    put("logoUrl", logoUrl.trim())
+                    put("categoryName", categoryName.trim().ifBlank { "Live" })
+                    put("isPublished", true)
+                    put("inspectNow", true)
+                    if (!playlistId.isNullOrBlank()) put("playlistId", playlistId.trim())
+                    if (!playlistName.isNullOrBlank()) put("playlistName", playlistName.trim())
+                    put(
+                        "servers",
+                        org.json.JSONArray().apply {
+                            validServers.forEachIndexed { idx, srv ->
+                                put(
+                                    org.json.JSONObject().apply {
+                                        if (!srv.id.isNullOrBlank()) put("id", srv.id)
+                                        put("label", srv.label.trim().ifBlank { "Server ${idx + 1}" })
+                                        put("pageUrl", srv.pageUrl.trim())
+                                        put("referer", srv.referer.trim())
+                                        put("userAgent", srv.userAgent.trim())
+                                        put("priorityOrder", idx)
+                                        put("isEnabled", srv.isEnabled)
+                                        put("autoFallbackEnabled", srv.autoFallbackEnabled)
+                                        put("sourceKind", "WEBPAGE")
+                                    }
+                                )
+                            }
+                        }
+                    )
+                }
+
+                repository.businessClient.invokeAdminApi("resolver_save_channel_pages", payload)
+                    .onSuccess { json ->
+                        json.optJSONObject("overview")?.let {
+                            _resolverOverview.value = com.example.live.data.api.DynamicStreamResolverRepository.parseOverview(it)
+                        }
+                        val resultsArr = json.optJSONArray("serverResults")
+                        var workingCount = 0
+                        val totalChecked = resultsArr?.length() ?: 0
+                        if (resultsArr != null) {
+                            for (i in 0 until resultsArr.length()) {
+                                if (resultsArr.optJSONObject(i)?.optBoolean("ok", false) == true) workingCount++
+                            }
+                        }
+                        val msg = if (totalChecked > 0) {
+                            "Saved \"$cleanName\" · $workingCount/$totalChecked servers extracted stream URLs"
+                        } else {
+                            "Saved \"$cleanName\" with ${validServers.size} server page(s)"
+                        }
+                        _statusMessage.value = msg
+                        repository.adminListPlaylists().onSuccess { _adminPlaylists.value = it }
+                        repository.refreshBootstrap(isSignedIn = true)
+                        onDone(true, msg)
+                    }
+                    .onFailure { err ->
+                        val errMsg = err.message ?: "Failed to inspect & save channel"
+                        _statusMessage.value = errMsg
+                        onDone(false, errMsg)
+                    }
+            } finally {
+                _isResolverBusy.value = false
+            }
+        }
+    }
+
+    fun addResolverServerPage(
+        channelId: String,
+        label: String,
+        pageUrl: String,
+        onDone: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        launchSafely {
+            _isResolverBusy.value = true
+            try {
+                val payload = org.json.JSONObject().apply {
+                    put("channelId", channelId)
+                    put("label", label.trim())
+                    put("pageUrl", pageUrl.trim())
+                }
+                repository.businessClient.invokeAdminApi("resolver_add_server_page", payload)
+                    .onSuccess { json ->
+                        json.optJSONObject("overview")?.let {
+                            _resolverOverview.value = com.example.live.data.api.DynamicStreamResolverRepository.parseOverview(it)
+                        }
+                        val outcome = json.optJSONObject("outcome")
+                        val ok = outcome?.optBoolean("ok", false) == true
+                        val msg = if (ok) {
+                            "Server added & stream URL extracted"
+                        } else {
+                            "Server saved (${outcome?.optString("error")?.ifBlank { "Inspection pending" }})"
+                        }
+                        _statusMessage.value = msg
+                        repository.refreshBootstrap(isSignedIn = true)
+                        onDone(true, msg)
+                    }
+                    .onFailure { err ->
+                        val errMsg = err.message ?: "Failed to add server page"
+                        _statusMessage.value = errMsg
+                        onDone(false, errMsg)
+                    }
+            } finally {
+                _isResolverBusy.value = false
+            }
+        }
+    }
+
+    fun deleteResolverServer(serverId: String) {
+        launchSafely {
+            _isResolverBusy.value = true
+            try {
+                repository.businessClient.invokeAdminApi(
+                    "resolver_delete_server",
+                    org.json.JSONObject().put("serverId", serverId)
+                ).onSuccess { json ->
+                    json.optJSONObject("overview")?.let {
+                        _resolverOverview.value = com.example.live.data.api.DynamicStreamResolverRepository.parseOverview(it)
+                    }
+                    _statusMessage.value = "Server removed"
+                    repository.refreshBootstrap(isSignedIn = true)
+                }.onFailure { _statusMessage.value = it.message ?: "Failed to remove server" }
+            } finally {
+                _isResolverBusy.value = false
+            }
+        }
+    }
+
+    fun deleteResolverChannel(channelId: String, channelName: String) {
+        launchSafely {
+            _isResolverBusy.value = true
+            try {
+                repository.businessClient.invokeAdminApi(
+                    "resolver_delete_channel",
+                    org.json.JSONObject().put("channelId", channelId)
+                ).onSuccess { json ->
+                    json.optJSONObject("overview")?.let {
+                        _resolverOverview.value = com.example.live.data.api.DynamicStreamResolverRepository.parseOverview(it)
+                    }
+                    _statusMessage.value = "Removed \"$channelName\" from Beyond Sync"
+                    repository.refreshBootstrap(isSignedIn = true)
+                }.onFailure { _statusMessage.value = it.message ?: "Failed to delete channel" }
+            } finally {
+                _isResolverBusy.value = false
+            }
+        }
+    }
+
+    fun recordBulkPlaylistImportSummary(
+        playlistId: String?,
+        fileName: String,
+        totalEntries: Int,
+        importedChannels: Int,
+        groupedChannels: Int,
+        serverVariantsCount: Int,
+        duplicateCount: Int,
+        rejectedCount: Int
+    ) {
+        launchSafely {
+            val payload = org.json.JSONObject().apply {
+                if (!playlistId.isNullOrBlank()) put("playlistId", playlistId)
+                put("fileName", fileName)
+                put("totalEntries", totalEntries)
+                put("importedChannels", importedChannels)
+                put("groupedChannels", groupedChannels)
+                put("serverVariantsCount", serverVariantsCount)
+                put("duplicateCount", duplicateCount)
+                put("rejectedCount", rejectedCount)
+            }
+            repository.businessClient.invokeAdminApi("resolver_record_playlist_import", payload)
+        }
+    }
+
+    fun syncGroupedChannelsToDynamicCms(
+        groups: List<com.example.live.data.models.PlaylistImportReviewGroup>,
+        onDone: (Int, Int) -> Unit = { _, _ -> }
+    ) {
+        launchSafely {
+            val activeGroups = groups.filter { g -> g.mergeEnabled && g.variants.any { it.selectedForMerge } }
+            if (activeGroups.isEmpty()) {
+                onDone(0, 0)
+                return@launchSafely
+            }
+            _isAdminBusy.value = true
+            try {
+                var syncedChannels = 0
+                var syncedServers = 0
+                for (grp in activeGroups) {
+                    val selectedVariants = grp.variants.filter { it.selectedForMerge }.sortedBy { it.priorityOrder }
+                    val primary = selectedVariants.firstOrNull()?.channel ?: continue
+                    val saveChRes = repository.businessClient.invokeAiApi(
+                        "cms_save_channel",
+                        org.json.JSONObject().apply {
+                            put("name", grp.suggestedChannelName.ifBlank { primary.channelName })
+                            put("channelKey", grp.normalizedBaseName.replace("name:", "").replace("url:", ""))
+                            put("logoUrl", grp.logoUrl.ifBlank { primary.logoUrl })
+                            put("language", "Arabic")
+                            put("isPublished", true)
+                            put("streamUrl", primary.streamUrl)
+                            put("streamType", primary.streamFormat.ifBlank { "HLS" })
+                        }
+                    ).getOrNull()
+                    val cmsChannelId = saveChRes?.optJSONObject("channel")?.optString("id")?.takeIf { it.isNotBlank() }
+                    if (!cmsChannelId.isNullOrBlank()) {
+                        syncedChannels++
+                        // Add remaining servers (2, 3, ...) as ordered backup servers on the single channel
+                        selectedVariants.drop(1).forEachIndexed { idx, variant ->
+                            repository.businessClient.invokeAiApi(
+                                "cms_save_source",
+                                org.json.JSONObject().apply {
+                                    put("channelId", cmsChannelId)
+                                    put("label", variant.serverLabel)
+                                    put("streamUrl", variant.channel.streamUrl)
+                                    put("streamType", variant.channel.streamFormat.ifBlank { "HLS" })
+                                    put("isEnabled", true)
+                                    put("priorityOrder", idx + 1)
+                                }
+                            ).onSuccess { syncedServers++ }
+                        }
+                    }
+                }
+                if (syncedChannels > 0) {
+                    repository.refreshBootstrap(isSignedIn = true)
+                }
+                onDone(syncedChannels, syncedServers + syncedChannels)
+            } finally {
+                _isAdminBusy.value = false
+            }
         }
     }
 }

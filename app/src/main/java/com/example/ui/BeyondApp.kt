@@ -16,6 +16,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
@@ -31,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -342,6 +346,9 @@ fun BeyondApp(
     }
 
     val selectedMedia by viewModel.selectedMedia.collectAsState()
+    val selectedStudioBrand by viewModel.selectedStudioBrand.collectAsState()
+    val studioCatalogItems by viewModel.studioCatalogItems.collectAsState()
+    val isLoadingStudioCatalog by viewModel.isLoadingStudioCatalog.collectAsState()
     val activePlayerMedia by viewModel.activePlayerMedia.collectAsState()
     val isAddonsOpen by viewModel.isAddonsOpen.collectAsState()
     val isProfileOpen by viewModel.isProfileOpen.collectAsState()
@@ -366,6 +373,10 @@ fun BeyondApp(
 
     LaunchedEffect(businessState.cmsChannelsState) {
         liveViewModel.applyCmsChannelsState(businessState.cmsChannelsState)
+    }
+
+    LaunchedEffect(businessState.publicPlaylists) {
+        liveViewModel.applyPublicPlaylists(businessState.publicPlaylists)
     }
 
     LaunchedEffect(isProfileOpen, currentUser?.uid) {
@@ -780,6 +791,7 @@ fun BeyondApp(
             isAddonsOpen ||
             isProfileOpen ||
             selectedMedia != null ||
+            selectedStudioBrand != null ||
             isBluetoothAudioOpen ||
             isAdminDashboardOpen ||
             isSubscriptionSheetOpen ||
@@ -800,6 +812,24 @@ fun BeyondApp(
         fun triggerGoogleSignInDirect() {
             viewModel.signInWithGoogle(context) { result ->
                 if (result.isFailure) {
+                    Toast.makeText(
+                        context,
+                        "Sign-in error: ${result.exceptionOrNull()?.message ?: "Check connection"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+
+        fun triggerAppleSignInDirect() {
+            viewModel.signInWithApple(context) { result ->
+                if (result.isSuccess) {
+                    Toast.makeText(
+                        context,
+                        "Signed in as ${result.getOrNull()?.displayName ?: "Apple User"}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
                     Toast.makeText(
                         context,
                         "Sign-in error: ${result.exceptionOrNull()?.message ?: "Check connection"}",
@@ -941,6 +971,9 @@ fun BeyondApp(
                 onSignInRequested = {
                     triggerGoogleSignInDirect()
                 },
+                onAppleSignInRequested = {
+                    triggerAppleSignInDirect()
+                },
                 onClearBankilyResult = { businessViewModel.clearLatestBankilyResult() },
                 onBack = { isSubscriptionSheetOpen = false }
             )
@@ -1008,25 +1041,6 @@ fun BeyondApp(
                 },
                 onBack = { activeWatchVideoSession = null },
                 modifier = Modifier.fillMaxSize()
-            )
-        } else if (liveChannel != null) {
-            val pickerChannels by liveViewModel.pickerChannels.collectAsState()
-            val livePlaybackPrefs by liveViewModel.playbackPreferences.collectAsState()
-            val alternateSources by liveViewModel.activeChannelAlternateSources.collectAsState()
-            LiveTvPlayerScreen(
-                channel = liveChannel,
-                allChannels = pickerChannels,
-                preferences = livePlaybackPrefs,
-                isInPipMode = isInPipMode,
-                alternateSources = alternateSources,
-                onReportSourceSuccess = { url -> liveViewModel.reportSourceSuccess(url) },
-                onReportSourceFailure = { ch, url, reason ->
-                    liveViewModel.reportSourceFailure(ch, url, reason)
-                },
-                onSelectChannel = { next -> gatePlayLiveChannel(next) },
-                onToggleFavorite = { ch -> liveViewModel.toggleFavorite(ch) },
-                onSearchChannels = { q -> liveViewModel.searchLiveChannels(q) },
-                onBack = { liveViewModel.dismissLivePlayer() }
             )
         } else if (playerMedia != null) {
             val bookmarkedIds by viewModel.bookmarkedIds.collectAsState()
@@ -1232,6 +1246,9 @@ fun BeyondApp(
                     }
                 }
             },
+            onAppleSignInClick = {
+                triggerAppleSignInDirect()
+            },
             onSignOutClick = {
                 viewModel.signOut()
                 Toast.makeText(context, "Signed out", Toast.LENGTH_SHORT).show()
@@ -1352,6 +1369,16 @@ fun BeyondApp(
                 viewModel.saveRatingAndComment(media, rating, comment)
             }
         )
+        } else if (selectedStudioBrand != null) {
+            val activeStudio = selectedStudioBrand!!
+            com.example.ui.home.StudioCatalogScreen(
+                brand = activeStudio,
+                items = studioCatalogItems,
+                isLoading = isLoadingStudioCatalog,
+                onItemClick = { item -> viewModel.onMediaClicked(item) },
+                onRefresh = { viewModel.refreshSelectedStudioBrand() },
+                onBack = { viewModel.dismissStudioBrand() }
+            )
         } else if (activeMangaChapterId != null) {
         val readerState by mangaViewModel.readerState.collectAsState()
         val readingMode by mangaViewModel.readingMode.collectAsState()
@@ -1390,12 +1417,16 @@ fun BeyondApp(
             isAndroidTv = runtimeConfig.isAndroidTv,
             availableWidthDp = maxWidth.value
         )
+        val liveSelectedTab by liveViewModel.selectedTab.collectAsState()
+        val isLockedWebsitePortalActive = currentRoute == Screen.Live.route &&
+            liveSelectedTab == com.example.live.domain.models.LiveSectionTab.WEBSITE_LIVE &&
+            businessState.globalConfig.websiteIntegrationConfig.isLiveSectionVisible
         val pagerContent: @Composable (Modifier) -> Unit = { containerModifier ->
             Box(modifier = containerModifier) {
                 HorizontalPager(
                     state = pagerState,
                     beyondViewportPageCount = 0,
-                    userScrollEnabled = !runtimeConfig.isAndroidTv,
+                    userScrollEnabled = !runtimeConfig.isAndroidTv && !isLockedWebsitePortalActive,
                     modifier = Modifier.fillMaxSize()
                 ) { pageIndex ->
                     when (PrimaryTabScreens[pageIndex]) {
@@ -1419,9 +1450,15 @@ fun BeyondApp(
                             )
                         }
                         Screen.Live -> {
+                            val userWebsiteFgCode by businessViewModel.userWebsiteFgCode.collectAsState()
                             LiveHubScreen(
                                 viewModel = liveViewModel,
-                                onWatchChannel = { ch -> gatePlayLiveChannel(ch) }
+                                onWatchChannel = { ch -> gatePlayLiveChannel(ch) },
+                                websiteConfig = businessState.globalConfig.websiteIntegrationConfig,
+                                sectionsConfig = businessState.globalConfig.sectionsConfig,
+                                userWebsiteFgCode = userWebsiteFgCode,
+                                onSaveUserWebsiteFgCode = { code -> businessViewModel.saveUserWebsiteFgCode(code) },
+                                onClearUserWebsiteFgCode = { businessViewModel.clearUserWebsiteFgCode() }
                             )
                         }
                         Screen.Anime -> {
@@ -1566,6 +1603,47 @@ fun BeyondApp(
         }
         }
 
+        if (liveChannel != null && !isSuspendedNonAdmin && !isMaintenanceNonAdmin) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .clickable(enabled = false) {}
+            ) {
+                if (liveChannel.playerType.equals("WEB", ignoreCase = true)) {
+                    com.example.live.player.LiveWebPlayerScreen(
+                        channel = liveChannel,
+                        onToggleFavorite = { ch -> liveViewModel.toggleFavorite(ch) },
+                        onBack = { liveViewModel.dismissLivePlayer() }
+                    )
+                } else {
+                    val pickerChannels by liveViewModel.pickerChannels.collectAsState()
+                    val livePlaybackPrefs by liveViewModel.playbackPreferences.collectAsState()
+                    val alternateSources by liveViewModel.activeChannelAlternateSources.collectAsState()
+                    LiveTvPlayerScreen(
+                        channel = liveChannel,
+                        allChannels = pickerChannels,
+                        preferences = livePlaybackPrefs,
+                        isInPipMode = isInPipMode,
+                        alternateSources = alternateSources,
+                        onReportSourceSuccess = { url -> liveViewModel.reportSourceSuccess(url) },
+                        onReportSourceFailure = { ch, url, reason ->
+                            liveViewModel.reportSourceFailure(ch, url, reason)
+                        },
+                        onRecoverPlaybackOnRetry = { ch, url, reason ->
+                            liveViewModel.recoverChannelOnRetry(ch, url, reason) {
+                                businessViewModel.refreshNow(currentUser != null)
+                            }
+                        },
+                        onSelectChannel = { next -> gatePlayLiveChannel(next) },
+                        onToggleFavorite = { ch -> liveViewModel.toggleFavorite(ch) },
+                        onSearchChannels = { q -> liveViewModel.searchLiveChannels(q) },
+                        onBack = { liveViewModel.dismissLivePlayer() }
+                    )
+                }
+            }
+        }
+
         if (activePlayer != null) {
             val activePlayerPortrait by liveViewModel.activePlayerPortrait.collectAsState()
             PlayerProfileDialog(
@@ -1675,7 +1753,21 @@ fun BeyondApp(
                     )
                 },
                 text = {
-                    Text(text = strings.signInRequiredActionBody)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(text = strings.signInRequiredActionBody)
+                        OutlinedButton(
+                            onClick = {
+                                showSignInRequiredDialog = false
+                                triggerAppleSignInDirect()
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp)
+                                .testTag("sign_in_required_apple_button")
+                        ) {
+                            Text(strings.signInWithApple, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                 },
                 confirmButton = {
                     Button(

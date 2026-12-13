@@ -44,6 +44,7 @@ const ALL_PERMISSION_KEYS = [
   "audit_logs",
   "ai_assistant",
   "channels_cms",
+  "playlist_manager",
 ] as const;
 
 export function createServiceSupabase(): SupabaseClient {
@@ -126,14 +127,15 @@ async function verifyFirebaseJwtCryptographically(token: string): Promise<Verifi
   if (!valid) return null;
 
   const sub = String(payload?.sub ?? payload?.user_id ?? "").trim();
-  const email = String(payload?.email ?? "").trim().toLowerCase();
-  if (!sub || !email) return null;
+  const rawEmail = String(payload?.email ?? "").trim().toLowerCase();
+  if (!sub) return null;
+  const email = rawEmail || `${sub}@firebase-user.beyond.local`;
 
   return {
     userId: sub,
     email,
     emailVerified: Boolean(payload?.email_verified),
-    displayName: String(payload?.name ?? email.split("@")[0] ?? "Beyond Member"),
+    displayName: String(payload?.name ?? (rawEmail ? rawEmail.split("@")[0] : null) ?? "Beyond Member"),
     avatarUrl: typeof payload?.picture === "string" ? payload.picture : null,
   };
 }

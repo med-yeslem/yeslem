@@ -126,7 +126,8 @@ fun AdminGlobalConfigSection(businessViewModel: BeyondBusinessViewModel) {
                                 addonsConfig = state.globalConfig.addonsConfig,
                                 appIconUrl = state.globalConfig.appIconUrl,
                                 storeLinksConfig = state.globalConfig.storeLinksConfig,
-                                channelsPatchConfig = state.globalConfig.channelsPatchConfig
+                                channelsPatchConfig = state.globalConfig.channelsPatchConfig,
+                                websiteIntegrationConfig = state.globalConfig.websiteIntegrationConfig
                             )
                         )
                     },
@@ -271,7 +272,8 @@ fun AdminRolesSection(businessViewModel: BeyondBusinessViewModel) {
         "app_versions",
         "audit_logs",
         "ai_assistant",
-        "channels_cms"
+        "channels_cms",
+        "playlist_manager"
     )
     var selectedPerms by remember { mutableStateOf(mapOf("overview" to true, "payments" to true)) }
 
@@ -313,6 +315,7 @@ fun AdminRolesSection(businessViewModel: BeyondBusinessViewModel) {
                         "audit_logs" -> strings.adminTabLogs
                         "ai_assistant" -> "AI Assistant"
                         "channels_cms" -> "Channels & Categories CMS"
+                        "playlist_manager" -> "Playlist Manager"
                         else -> pk
                     }
                     ConfigToggle(permLabel, granted) { next ->

@@ -34,6 +34,7 @@ data class CoreStrings(
     val languageTitle: String,
     val editProfile: String,
     val signInWithGoogle: String,
+    val signInWithApple: String,
     val signOut: String,
     val signInSubtitle: String,
     val tabFavorites: String,
@@ -82,6 +83,12 @@ data class CoreStrings(
     val watchNow: String,
     val detailsLabel: String,
     val titlesCountFormat: String,
+    val popularNetworks: String = "Popular Networks",
+    val popularCompanies: String = "Popular Companies",
+    val studioAllFilter: String = "All",
+    val studioNetworkSubtitle: String = "Streaming Network",
+    val studioCompanySubtitle: String = "Production Studio",
+    val studioEmptyMessage: String = "No titles available right now. Tap Retry to fetch again.",
     // Movies & Anime & Manga
     val continueWatchingTitle: String,
     val popularMovies: String,
@@ -516,6 +523,7 @@ data class AppStrings(
     val languageTitle: String get() = core.languageTitle
     val editProfile: String get() = core.editProfile
     val signInWithGoogle: String get() = core.signInWithGoogle
+    val signInWithApple: String get() = core.signInWithApple
     val signOut: String get() = core.signOut
     val signInSubtitle: String get() = core.signInSubtitle
     val tabFavorites: String get() = core.tabFavorites
@@ -563,6 +571,12 @@ data class AppStrings(
     val watchNow: String get() = core.watchNow
     val detailsLabel: String get() = core.detailsLabel
     val titlesCountFormat: String get() = core.titlesCountFormat
+    val popularNetworks: String get() = core.popularNetworks
+    val popularCompanies: String get() = core.popularCompanies
+    val studioAllFilter: String get() = core.studioAllFilter
+    val studioNetworkSubtitle: String get() = core.studioNetworkSubtitle
+    val studioCompanySubtitle: String get() = core.studioCompanySubtitle
+    val studioEmptyMessage: String get() = core.studioEmptyMessage
     val continueWatchingTitle: String get() = core.continueWatchingTitle
     val popularMovies: String get() = core.popularMovies
     val newReleases: String get() = core.newReleases
@@ -1072,8 +1086,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         languageTitle = "LANGUAGE",
         editProfile = "Edit Profile",
         signInWithGoogle = "Sign in with Google",
+        signInWithApple = "Sign in with Apple",
         signOut = "Sign Out",
-        signInSubtitle = "Sign in with Google to customize your profile, rate & comment on titles, and sync your watchlists & tournaments.",
+        signInSubtitle = "Sign in to customize your profile, rate & comment on titles, and sync your watchlists & tournaments.",
         tabFavorites = "Favorites",
         tabMovies = "Movies",
         tabShows = "TV Shows",
@@ -1119,6 +1134,12 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         watchNow = "Watch Now",
         detailsLabel = "Details",
         titlesCountFormat = "%d titles",
+        popularNetworks = "Popular Networks",
+        popularCompanies = "Popular Companies",
+        studioAllFilter = "All",
+        studioNetworkSubtitle = "Streaming Network",
+        studioCompanySubtitle = "Production Studio",
+        studioEmptyMessage = "No titles available right now. Tap Retry to fetch again.",
         continueWatchingTitle = "Continue Watching",
         popularMovies = "Popular Movies",
         newReleases = "New Releases",
@@ -1542,8 +1563,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         languageTitle = "اللغة",
         editProfile = "تعديل الملف",
         signInWithGoogle = "تسجيل الدخول عبر Google",
+        signInWithApple = "تسجيل الدخول عبر Apple",
         signOut = "تسجيل الخروج",
-        signInSubtitle = "سجّل الدخول بحساب Google لتخصيص ملفك الشخصي وتقييم الأعمال ومزامنة قوائمك وبطولاتك المفضلة.",
+        signInSubtitle = "سجّل الدخول لتخصيص ملفك الشخصي وتقييم الأعمال ومزامنة قوائمك وبطولاتك المفضلة.",
         tabFavorites = "المفضلة",
         tabMovies = "الأفلام",
         tabShows = "المسلسلات",
@@ -1589,6 +1611,12 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         watchNow = "شاهد الآن",
         detailsLabel = "التفاصيل",
         titlesCountFormat = "%d عمل",
+        popularNetworks = "الشبكات الشهيرة",
+        popularCompanies = "شركات الإنتاج الشهيرة",
+        studioAllFilter = "الكل",
+        studioNetworkSubtitle = "شبكة بث",
+        studioCompanySubtitle = "شركة إنتاج",
+        studioEmptyMessage = "لا تتوفر أعمال حالياً. اضغط إعادة المحاولة للتحديث.",
         continueWatchingTitle = "متابعة المشاهدة",
         popularMovies = "أفلام شائعة",
         newReleases = "أحدث الإصدارات",
@@ -2012,8 +2040,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         languageTitle = "LANGUE",
         editProfile = "Modifier le profil",
         signInWithGoogle = "Se connecter avec Google",
+        signInWithApple = "Se connecter avec Apple",
         signOut = "Déconnexion",
-        signInSubtitle = "Connectez-vous avec Google pour personnaliser votre profil, noter vos films et synchroniser vos listes.",
+        signInSubtitle = "Connectez-vous pour personnaliser votre profil, noter vos films et synchroniser vos listes.",
         tabFavorites = "Favoris",
         tabMovies = "Films",
         tabShows = "Séries",
@@ -2059,6 +2088,12 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         watchNow = "Regarder",
         detailsLabel = "Détails",
         titlesCountFormat = "%d titres",
+        popularNetworks = "Réseaux populaires",
+        popularCompanies = "Studios populaires",
+        studioAllFilter = "Tout",
+        studioNetworkSubtitle = "Plateforme de streaming",
+        studioCompanySubtitle = "Studio de production",
+        studioEmptyMessage = "Aucun titre disponible pour le moment. Appuyez sur Réessayer.",
         continueWatchingTitle = "Reprendre la lecture",
         popularMovies = "Films populaires",
         newReleases = "Nouvelles sorties",

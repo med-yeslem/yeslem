@@ -765,6 +765,32 @@ class BeyondAiViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun updateSourcePriorityAndFallback(
+        src: CmsChannelSourceItem,
+        newPriorityOrder: Int? = null,
+        autoFallbackEnabled: Boolean? = null
+    ) {
+        launchSafely {
+            repository.invokeCmsAction(
+                "cms_save_source",
+                JSONObject().apply {
+                    put("id", src.id)
+                    put("channelId", src.channelId)
+                    put("label", src.label)
+                    put("streamUrl", src.streamUrl)
+                    put("streamType", src.streamType)
+                    put("referer", src.referer)
+                    put("userAgent", src.userAgent)
+                    put("isEnabled", src.isEnabled)
+                    put("priorityOrder", newPriorityOrder ?: src.priorityOrder)
+                    if (autoFallbackEnabled != null) put("autoFallbackEnabled", autoFallbackEnabled)
+                }
+            ).onSuccess {
+                onCmsChangedCallback?.invoke()
+            }
+        }
+    }
+
     fun rollbackChannel(channelId: String, versionNumber: Int) {
         launchSafely {
             repository.invokeCmsAction(

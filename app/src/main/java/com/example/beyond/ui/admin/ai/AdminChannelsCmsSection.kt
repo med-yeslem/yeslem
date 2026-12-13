@@ -532,7 +532,13 @@ fun AdminChannelsCmsSection(
                 onToggleSource = { srcId, en -> aiViewModel.toggleSource(srcId, en) },
                 onTestSource = { src -> aiViewModel.testSource(src.id, src.streamUrl, src.referer, src.userAgent) },
                 onEditSource = { src -> showAddSourceForChannelId = channel.id to src },
-                onDeleteSource = { srcId -> aiViewModel.deleteSource(srcId) }
+                onDeleteSource = { srcId -> aiViewModel.deleteSource(srcId) },
+                onMoveSourcePriority = { src, nextOrder ->
+                    aiViewModel.updateSourcePriorityAndFallback(src, newPriorityOrder = nextOrder)
+                },
+                onToggleSourceFallback = { src, enabled ->
+                    aiViewModel.updateSourcePriorityAndFallback(src, autoFallbackEnabled = enabled)
+                }
             )
         }
 
@@ -1282,7 +1288,9 @@ private fun CmsChannelCard(
     onToggleSource: (String, Boolean) -> Unit,
     onTestSource: (CmsChannelSourceItem) -> Unit,
     onEditSource: (CmsChannelSourceItem) -> Unit,
-    onDeleteSource: (String) -> Unit
+    onDeleteSource: (String) -> Unit,
+    onMoveSourcePriority: (CmsChannelSourceItem, Int) -> Unit,
+    onToggleSourceFallback: (CmsChannelSourceItem, Boolean) -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     val healthColor = when (channel.healthStatus.uppercase()) {
@@ -1369,7 +1377,16 @@ private fun CmsChannelCard(
         }
 
         if (expanded) {
-            channel.sources.forEach { src ->
+            val orderedSources = remember(channel.sources) {
+                channel.sources.sortedBy { it.priorityOrder }
+            }
+            orderedSources.forEachIndexed { idx, src ->
+                val srcHealthColor = when {
+                    src.needsRefresh -> Color(0xFFFBBF24)
+                    src.healthStatus.equals("WORKING", ignoreCase = true) -> Color(0xFF4ADE80)
+                    src.healthStatus.equals("UNAVAILABLE", ignoreCase = true) -> Color(0xFFF87171)
+                    else -> cs.onSurfaceVariant
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1384,7 +1401,30 @@ private fun CmsChannelCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("${src.label} (${src.streamType})", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "#${idx + 1} ${src.label} (${src.streamType})",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.5.sp
+                                )
+                                Text(
+                                    text = if (src.needsRefresh) "REFRESH NEEDED" else src.healthStatus,
+                                    color = srcHealthColor,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                                if (src.consecutiveFailures > 0) {
+                                    Text(
+                                        text = "${src.consecutiveFailures} fails",
+                                        color = Color(0xFFF87171),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                             Text(
                                 text = src.streamUrl,
                                 color = cs.onSurfaceVariant,
@@ -1402,14 +1442,41 @@ private fun CmsChannelCard(
                             modifier = Modifier.testTag("cms_source_switch_${src.id}")
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TextButton(onClick = { onTestSource(src) }) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(14.dp))
-                            Text("Test", fontSize = 11.5.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = { onTestSource(src) }) {
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Text("Test", fontSize = 11.5.sp)
+                            }
+                            TextButton(onClick = { onEditSource(src) }) { Text("Edit", fontSize = 11.5.sp) }
+                            TextButton(onClick = { onDeleteSource(src.id) }) {
+                                Text("Delete", color = Color(0xFFF87171), fontSize = 11.5.sp)
+                            }
                         }
-                        TextButton(onClick = { onEditSource(src) }) { Text("Edit URL / Referer", fontSize = 11.5.sp) }
-                        TextButton(onClick = { onDeleteSource(src.id) }) {
-                            Text("Delete", color = Color(0xFFF87171), fontSize = 11.5.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            FilterChip(
+                                selected = src.autoFallbackEnabled,
+                                onClick = { onToggleSourceFallback(src, !src.autoFallbackEnabled) },
+                                label = { Text("Auto-Fallback", fontSize = 10.sp) }
+                            )
+                            if (idx > 0) {
+                                IconButton(
+                                    onClick = { onMoveSourcePriority(src, (src.priorityOrder - 1).coerceAtLeast(0)) }
+                                ) {
+                                    Icon(Icons.Rounded.ArrowUpward, contentDescription = "Higher priority", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                            if (idx < orderedSources.lastIndex) {
+                                IconButton(
+                                    onClick = { onMoveSourcePriority(src, src.priorityOrder + 1) }
+                                ) {
+                                    Icon(Icons.Rounded.ArrowDownward, contentDescription = "Lower priority", modifier = Modifier.size(16.dp))
+                                }
+                            }
                         }
                     }
                 }

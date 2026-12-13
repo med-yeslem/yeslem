@@ -1242,6 +1242,26 @@ class IptvRepository(
         }
     }
 
+    suspend fun applyResolvedChannelPlayback(
+        channelId: String,
+        resolved: com.example.live.data.models.ResolvedPlaybackConfig
+    ) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val headersJsonStr = if (resolved.headers.isEmpty()) null else JSONObject().apply {
+            resolved.headers.forEach { (k, v) -> put(k, v) }
+        }.toString()
+        channelDao.updateResolvedChannelPlayback(
+            channelId = channelId,
+            streamUrl = resolved.streamUrl,
+            audioStreamUrl = resolved.audioStreamUrl,
+            userAgent = resolved.userAgent,
+            referer = resolved.referer,
+            headersJson = headersJsonStr,
+            checkedAtMs = now
+        )
+        markSourceWorking(resolved.streamUrl)
+    }
+
     suspend fun syncCmsChannels(cmsState: com.example.beyond.business.CmsLiveChannelsState) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val existingCms = channelDao.getChannelsForProvider(CMS_PROVIDER_ID).associateBy { it.id }
@@ -1262,7 +1282,14 @@ class IptvRepository(
         )
 
         val entities = published.map { ch ->
-            val primarySource = ch.sources.first()
+            val enabledSources = ch.sources.filter { it.isEnabled }.sortedBy { it.priorityOrder }
+            val primarySource = enabledSources.firstOrNull {
+                !it.needsRefresh && !it.resolvedUrl.isNullOrBlank() &&
+                    (it.resolvedExpiresAtMs <= 0L || it.resolvedExpiresAtMs > now + 15_000L)
+            } ?: enabledSources.firstOrNull {
+                !it.healthStatus.equals("UNAVAILABLE", ignoreCase = true)
+            } ?: enabledSources.firstOrNull() ?: ch.sources.first()
+
             val roomId = "cms_${ch.id}"
             val prev = existingCms[roomId]
             val fav = prev?.isFavorite ?: (existingFavs[roomId]?.isFavorite == true)
@@ -1274,9 +1301,12 @@ class IptvRepository(
             val isFootball = catLower.contains("football") || catLower.contains("bein") || nameLower.contains("bein")
             val isArabic = ch.language.equals("Arabic", ignoreCase = true) ||
                 ch.countryCode?.uppercase(Locale.US) in setOf("QA", "SA", "AE", "EG", "MA", "MR", "TN", "DZ", "KW", "BH", "OM", "JO", "LB", "IQ", "SY", "LY", "SD", "YE", "PS")
-            val headersJsonStr = if (primarySource.headers.isEmpty()) null else JSONObject().apply {
-                primarySource.headers.forEach { (k, v) -> put(k, v) }
+            val effHeaders = primarySource.effectiveHeaders()
+            val headersJsonStr = if (effHeaders.isEmpty()) null else JSONObject().apply {
+                effHeaders.forEach { (k, v) -> put(k, v) }
             }.toString()
+            val effStreamUrl = primarySource.effectiveStreamUrl(now)
+            val effAudioUrl = primarySource.effectiveAudioUrl(now)
 
             LiveChannelEntity(
                 id = roomId,
@@ -1284,8 +1314,8 @@ class IptvRepository(
                 name = ch.name,
                 originalName = ch.name,
                 logoUrl = ch.logoUrl,
-                streamUrl = primarySource.streamUrl,
-                audioStreamUrl = null,
+                streamUrl = effStreamUrl,
+                audioStreamUrl = effAudioUrl,
                 category = if (ch.categoryId.isNullOrBlank()) "Uncategorized" else ch.categoryName,
                 countryCode = ch.countryCode,
                 countryName = null,
@@ -1306,8 +1336,8 @@ class IptvRepository(
                 isSports = isSports,
                 isFootball = isFootball,
                 isFavorite = fav,
-                userAgent = primarySource.userAgent,
-                referer = primarySource.referer,
+                userAgent = effHeaders["User-Agent"] ?: primarySource.userAgent,
+                referer = effHeaders["Referer"] ?: primarySource.referer,
                 headersJson = headersJsonStr,
                 lastWatchedAtMs = watched
             )
@@ -1318,17 +1348,18 @@ class IptvRepository(
 
         val cmsSources = published.flatMap { ch ->
             val canonical = ArabicSportsCatalog.normalizeChannelKey(ch.name, ch.slug.ifBlank { ch.id })
-            ch.sources.mapIndexed { idx, src ->
+            ch.sources.filter { it.isEnabled }.sortedBy { it.priorityOrder }.mapIndexed { idx, src ->
+                val effHeaders = src.effectiveHeaders()
                 ChannelSourceEntity(
                     sourceId = "cms_src_${src.id.ifBlank { "${ch.id}_$idx" }}",
                     canonicalChannelId = canonical,
                     channelName = ch.name,
-                    streamUrl = src.streamUrl,
-                    audioStreamUrl = null,
+                    streamUrl = src.effectiveStreamUrl(now),
+                    audioStreamUrl = src.effectiveAudioUrl(now),
                     sourceRepo = CMS_SOURCE_REPO,
                     sourceType = src.streamType.ifBlank { "HLS" },
-                    userAgent = src.userAgent,
-                    referer = src.referer,
+                    userAgent = effHeaders["User-Agent"] ?: src.userAgent,
+                    referer = effHeaders["Referer"] ?: src.referer,
                     validationStatus = when (src.healthStatus.uppercase(Locale.US)) {
                         "WORKING" -> ArabicSportsCatalog.STATUS_WORKING
                         "UNSTABLE" -> ArabicSportsCatalog.STATUS_WORKING

@@ -37,9 +37,12 @@ import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Paid
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.Button
@@ -79,10 +82,20 @@ data class AdminSectionMeta(
     val accentColor: Color,
     val subtitle: String,
     val isFeaturedHero: Boolean = false,
+    val testTagKey: String = permissionKey,
     val titleFor: (AppStrings) -> String
 )
 
 private val AllAdminSections = listOf(
+    AdminSectionMeta(
+        index = 15,
+        permissionKey = "playlist_manager",
+        icon = Icons.AutoMirrored.Rounded.PlaylistPlay,
+        accentColor = Color(0xFF0EA5E9),
+        subtitle = "Upload .m3u/.m3u8, logos & publish",
+        isFeaturedHero = true,
+        titleFor = { "Playlist Manager" }
+    ),
     AdminSectionMeta(
         index = 14,
         permissionKey = "channels_cms",
@@ -91,6 +104,26 @@ private val AllAdminSections = listOf(
         subtitle = "Categories, pictures, sources & ordering",
         isFeaturedHero = true,
         titleFor = { "Channels & Categories" }
+    ),
+    AdminSectionMeta(
+        index = 16,
+        permissionKey = "channels_cms",
+        testTagKey = "beyond_sync",
+        icon = Icons.Rounded.Sync,
+        accentColor = Color(0xFF14B8A6),
+        subtitle = "Stream resolver, servers & refresh jobs",
+        isFeaturedHero = true,
+        titleFor = { "Beyond Sync" }
+    ),
+    AdminSectionMeta(
+        index = 17,
+        permissionKey = "channels_cms",
+        testTagKey = "website_integration",
+        icon = Icons.Rounded.Public,
+        accentColor = Color(0xFF06B6D4),
+        subtitle = "Embed site, FG Code, ad & popup filter",
+        isFeaturedHero = true,
+        titleFor = { "Website Integration" }
     ),
     AdminSectionMeta(
         index = 13,
@@ -229,7 +262,11 @@ fun AdminDashboardScreen(
     val isSignedInOwner = com.example.beyond.business.BeyondBusinessOwnerRegistry.isOwnerEmail(effectiveOwnerEmail)
 
     val permittedSections = remember(access) {
-        AllAdminSections.filter { access.hasPermission(it.permissionKey) }
+        AllAdminSections.filter {
+            access.hasPermission(it.permissionKey) ||
+                (it.permissionKey == "playlist_manager" && access.hasPermission("channels_cms")) ||
+                (it.index == 17 && (access.hasPermission("global_config") || access.hasPermission("playlist_manager")))
+        }
     }
 
     var activeSectionIndex by rememberSaveable(permittedSections, initialSectionIndex) {
@@ -433,6 +470,8 @@ fun AdminDashboardScreen(
                     val idx = activeSectionIndex ?: 0
                     when (idx) {
                         13, 14 -> aiViewModel.loadWorkspace(force = true)
+                        16 -> businessViewModel.loadResolverOverview()
+                        17 -> businessViewModel.loadWebsiteIntegrationForAdmin()
                         else -> businessViewModel.loadAdminSection(idx)
                     }
                 },
@@ -469,7 +508,7 @@ fun AdminDashboardScreen(
                             icon = sec.icon,
                             accent = sec.accentColor,
                             onClick = { activeSectionIndex = sec.index },
-                            modifier = Modifier.testTag("admin_tab_${sec.permissionKey}")
+                            modifier = Modifier.testTag("admin_tab_${sec.testTagKey}")
                         )
                     }
                 }
@@ -484,7 +523,7 @@ fun AdminDashboardScreen(
                         icon = sec.icon,
                         accent = sec.accentColor,
                         onClick = { activeSectionIndex = sec.index },
-                        modifier = Modifier.testTag("admin_tab_${sec.permissionKey}")
+                        modifier = Modifier.testTag("admin_tab_${sec.testTagKey}")
                     )
                 }
             }
@@ -519,6 +558,16 @@ fun AdminDashboardScreen(
                     14 -> com.example.beyond.ui.admin.ai.AdminChannelsCmsSection(
                         aiViewModel = aiViewModel,
                         liveViewModel = liveViewModel
+                    )
+                    15 -> AdminPlaylistManagerSection(
+                        businessViewModel = businessViewModel,
+                        liveViewModel = liveViewModel
+                    )
+                    16 -> AdminStreamResolverSection(
+                        businessViewModel = businessViewModel
+                    )
+                    17 -> AdminWebsiteIntegrationSection(
+                        businessViewModel = businessViewModel
                     )
                 }
             }

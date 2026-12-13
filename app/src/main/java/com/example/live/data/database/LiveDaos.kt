@@ -141,6 +141,27 @@ interface LiveChannelDao {
         latencyMs: Long
     )
 
+    @Query("""
+        UPDATE live_channels
+        SET streamUrl = :streamUrl,
+            audioStreamUrl = :audioStreamUrl,
+            userAgent = :userAgent,
+            referer = :referer,
+            headersJson = :headersJson,
+            playbackStatus = 'WORKING',
+            lastHealthCheckMs = :checkedAtMs
+        WHERE id = :channelId
+    """)
+    suspend fun updateResolvedChannelPlayback(
+        channelId: String,
+        streamUrl: String,
+        audioStreamUrl: String?,
+        userAgent: String?,
+        referer: String?,
+        headersJson: String?,
+        checkedAtMs: Long
+    )
+
     @Query("DELETE FROM live_channels WHERE providerId = :providerId")
     suspend fun deleteChannelsForProvider(providerId: String)
 
