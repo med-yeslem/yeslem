@@ -1647,43 +1647,6 @@ fun SubscriptionAndBankilySheet(
 }
 
 @Composable
-fun RedeemCodeQuickDialog(
-    isBusy: Boolean,
-    onDismiss: () -> Unit,
-    onSubmit: (String) -> Unit
-) {
-    val strings = LocalAppStrings.current
-    var codeInput by rememberSaveable { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(strings.redeemSingleUseCodeTitle, fontWeight = FontWeight.Bold) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(strings.promoCodeSingleUseHint, fontSize = 13.sp)
-                OutlinedTextField(
-                    value = codeInput,
-                    onValueChange = { codeInput = it.uppercase(Locale.US) },
-                    label = { Text(strings.promoCodeInputLabel) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                enabled = !isBusy && codeInput.trim().length >= 6,
-                onClick = { onSubmit(codeInput.trim()) }
-            ) {
-                Text(strings.redeemCodeAction)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(strings.cancelAction) }
-        }
-    )
-}
-
-@Composable
 internal fun StatusPill(status: String) {
     val strings = LocalAppStrings.current
     val clean = status.uppercase(Locale.US)

@@ -47,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -459,9 +460,11 @@ private fun WebsiteNativeCatalogOverlay(
     onClickChannel: (WebsiteChannelItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val filteredChannels = catalog.channels.filter { ch ->
-        selectedCategory.equals("All", ignoreCase = true) ||
-            ch.category.equals(selectedCategory, ignoreCase = true)
+    val filteredChannels = remember(catalog.channels, selectedCategory) {
+        catalog.channels.filter { ch ->
+            selectedCategory.equals("All", ignoreCase = true) ||
+                ch.category.equals(selectedCategory, ignoreCase = true)
+        }
     }
 
     LazyColumn(

@@ -382,9 +382,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val _isProfileOpen = MutableStateFlow(false)
     val isProfileOpen: StateFlow<Boolean> = _isProfileOpen.asStateFlow()
 
-    private val _isFmhyOpen = MutableStateFlow(false)
-    val isFmhyOpen: StateFlow<Boolean> = _isFmhyOpen.asStateFlow()
-
     private val _isAddonsOpen = MutableStateFlow(false)
     val isAddonsOpen: StateFlow<Boolean> = _isAddonsOpen.asStateFlow()
 
@@ -840,14 +837,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissProfile() {
         _isProfileOpen.value = false
-    }
-
-    fun openFmhy() {
-        _isFmhyOpen.value = true
-    }
-
-    fun dismissFmhy() {
-        _isFmhyOpen.value = false
     }
 
     fun openAddons() {

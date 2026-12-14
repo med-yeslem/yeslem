@@ -5,7 +5,6 @@ import com.example.data.download.RealDownloadManager
 import com.example.data.local.AppDatabase
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.WatchProgressEntity
-import com.example.data.model.FmhyResource
 import com.example.data.model.MediaItem
 import com.example.data.model.MediaType
 import com.example.data.stremio.AddonManager
@@ -141,8 +140,6 @@ class MediaRepository(
                 }
         }
     }
-
-    val fmhyResources: List<FmhyResource> = emptyList()
 
     suspend fun fetchStreamsForMedia(item: MediaItem, episodeId: String? = null): List<StremioStream> = coroutineScope {
         val targetId = episodeId ?: item.imdbId ?: item.id
