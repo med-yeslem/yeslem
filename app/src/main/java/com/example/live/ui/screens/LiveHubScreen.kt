@@ -131,6 +131,7 @@ fun LiveHubScreen(
     onSaveUserWebsiteFgCode: (String) -> Unit = {},
     onClearUserWebsiteFgCode: () -> Unit = {},
     injectedWebsiteCatalog: WebsiteExtractedCatalog? = null,
+    onOpenWebsitePortal: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val strings = LocalAppStrings.current
@@ -514,9 +515,13 @@ fun LiveHubScreen(
                     containerTag = "live_two_step_switcher",
                     tabTagPrefix = "live_tab_",
                     onSelectTab = { tab ->
-                        viewModel.selectTab(tab)
-                        if (tab == LiveSectionTab.ALL_CHANNELS || tab == LiveSectionTab.WEBSITE_LIVE) {
-                            coroutineScope.launch { listState.scrollToItem(0) }
+                        if (tab == LiveSectionTab.WEBSITE_LIVE && onOpenWebsitePortal != null) {
+                            onOpenWebsitePortal()
+                        } else {
+                            viewModel.selectTab(tab)
+                            if (tab == LiveSectionTab.ALL_CHANNELS || tab == LiveSectionTab.WEBSITE_LIVE) {
+                                coroutineScope.launch { listState.scrollToItem(0) }
+                            }
                         }
                     }
                 )
@@ -1185,10 +1190,15 @@ fun LiveHubScreen(
                     containerTag = "live_floating_two_step_switcher",
                     tabTagPrefix = "live_floating_tab_",
                     onSelectTab = { tab ->
-                        viewModel.selectTab(tab)
-                        revealFloatingHeader = false
-                        if (tab == LiveSectionTab.ALL_CHANNELS || tab == LiveSectionTab.WEBSITE_LIVE) {
-                            coroutineScope.launch { listState.scrollToItem(0) }
+                        if (tab == LiveSectionTab.WEBSITE_LIVE && onOpenWebsitePortal != null) {
+                            revealFloatingHeader = false
+                            onOpenWebsitePortal()
+                        } else {
+                            viewModel.selectTab(tab)
+                            revealFloatingHeader = false
+                            if (tab == LiveSectionTab.ALL_CHANNELS || tab == LiveSectionTab.WEBSITE_LIVE) {
+                                coroutineScope.launch { listState.scrollToItem(0) }
+                            }
                         }
                     }
                 )
@@ -1576,7 +1586,6 @@ private fun LiveTwoStepSwitcherRow(
             }
             val labelText = when {
                 tab == LiveSectionTab.ALL_CHANNELS && totalChannelCount > 0 -> "$tabTitle ($totalChannelCount)"
-                tab == LiveSectionTab.WEBSITE_LIVE && websiteChannelCount > 0 -> "$tabTitle ($websiteChannelCount)"
                 else -> tabTitle
             }
             Box(

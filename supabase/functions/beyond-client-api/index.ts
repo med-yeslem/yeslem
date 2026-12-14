@@ -473,10 +473,16 @@ Deno.serve(async (req) => {
   }
 
   try {
+    const normalizeLang = (raw: unknown): "ar" | "fr" | "en" | undefined => {
+      const s = String(raw ?? "").trim().toLowerCase();
+      return s === "ar" || s === "fr" || s === "en" ? s : undefined;
+    };
+    const reqLang = normalizeLang(body?.language ?? body?.preferences?.preferred_language);
     const userRow = await ensureBeyondUserRecord(supabase, verified, {
       countryCode: validDetectedCountry ?? (typeof body?.countryCode === "string" ? body.countryCode : undefined),
       timezone: typeof body?.timezone === "string" ? body.timezone : undefined,
       handle: typeof body?.handle === "string" ? body.handle : undefined,
+      language: reqLang,
     });
 
     if (userRow.account_status === "SUSPENDED" && action !== "get_bootstrap") {
@@ -608,11 +614,31 @@ Deno.serve(async (req) => {
           platform: "android",
           app_version_code: Number(body?.appVersionCode ?? 1) || 1,
           timezone: String(body?.timezone ?? userRow.timezone ?? "UTC"),
+          preferred_language: reqLang ?? "en",
           is_active: true,
           last_seen_at: nowIso,
         }, { onConflict: "fcm_token" });
         if (error) throw error;
         return jsonResponse({ ok: true });
+      }
+
+      case "set_notification_language": {
+        const lang = reqLang ?? "en";
+        const tz = String(body?.timezone ?? userRow.timezone ?? "UTC").slice(0, 64);
+        const nowIso = new Date().toISOString();
+        await Promise.all([
+          supabase.from("beyond_notification_preferences").upsert({
+            user_id: verified.userId,
+            preferred_language: lang,
+            timezone: tz,
+            updated_at: nowIso,
+          }, { onConflict: "user_id" }),
+          supabase.from("beyond_device_tokens").update({
+            preferred_language: lang,
+            timezone: tz,
+          }).eq("user_id", verified.userId),
+        ]);
+        return jsonResponse({ ok: true, preferred_language: lang });
       }
 
       case "get_pending_notifications": {
@@ -922,13 +948,14 @@ Deno.serve(async (req) => {
           morning_hour_local: clampInt(p.morning_hour_local, 5, 12, 9),
           lineup_alerts: p.lineup_alerts !== false,
           highlights_alerts: p.highlights_alerts !== false,
-          live_goals_cards: Boolean(p.live_goals_cards),
-          live_halftime_fulltime: Boolean(p.live_halftime_fulltime),
+          live_goals_cards: p.live_goals_cards !== false,
+          live_halftime_fulltime: p.live_halftime_fulltime !== false,
           quiet_hours_enabled: Boolean(p.quiet_hours_enabled),
           quiet_start_hour: clampInt(p.quiet_start_hour, 0, 23, 23),
           quiet_end_hour: clampInt(p.quiet_end_hour, 0, 23, 7),
           daily_cap: clampInt(p.daily_cap, 1, 50, 10),
           timezone: String(p.timezone ?? userRow.timezone ?? "UTC").slice(0, 64),
+          ...(normalizeLang(p.preferred_language) ? { preferred_language: normalizeLang(p.preferred_language) } : {}),
           updated_at: new Date().toISOString(),
         };
         const { data, error } = await supabase

@@ -167,6 +167,21 @@ Deno.serve(async (req) => {
               dedupePrefix: `match_rem_${f.id}`,
               title: `Kickoff in ${minsToKickoff} min: ${f.home_team_name} vs ${f.away_team_name}`,
               body: `${f.competition_name} · Starting soon. Tap to open match centre & live streams.`,
+              localize: (lang) =>
+                lang === "ar"
+                  ? {
+                      title: `تبدأ بعد ${minsToKickoff} دقيقة: ${f.home_team_name} ضد ${f.away_team_name}`,
+                      body: `${f.competition_name} · تنطلق قريباً. اضغط لفتح مركز المباراة والبث المباشر.`,
+                    }
+                  : lang === "fr"
+                  ? {
+                      title: `Coup d'envoi dans ${minsToKickoff} min : ${f.home_team_name} vs ${f.away_team_name}`,
+                      body: `${f.competition_name} · Début imminent. Appuyez pour ouvrir le match en direct.`,
+                    }
+                  : {
+                      title: `Kickoff in ${minsToKickoff} min: ${f.home_team_name} vs ${f.away_team_name}`,
+                      body: `${f.competition_name} · Starting soon. Tap to open match centre & live streams.`,
+                    },
               deepLinkType: "MATCH",
               deepLinkId: f.id,
             });
@@ -185,16 +200,35 @@ Deno.serve(async (req) => {
           const localHour = getLocalHour(pref.timezone || "UTC");
           if (localHour !== Number(pref.morning_hour_local ?? 9)) continue;
 
-          const topLine = todayFixtures
+          const topEn = todayFixtures
             .slice(0, 3)
             .map((fx: any) => `${fx.home_team_name} vs ${fx.away_team_name}`)
+            .join(" · ");
+          const topAr = todayFixtures
+            .slice(0, 3)
+            .map((fx: any) => `${fx.home_team_name} ضد ${fx.away_team_name}`)
             .join(" · ");
           const res = await dispatchPushToUsers(supabase, {
             userIds: [pref.user_id],
             categoryKey: "morning_schedule",
             dedupePrefix: `morning_${todayKey}`,
             title: `Today's Football Schedule (${todayFixtures.length} matches)`,
-            body: topLine,
+            body: topEn,
+            localize: (lang) =>
+              lang === "ar"
+                ? {
+                    title: `جدول مباريات اليوم (${todayFixtures.length} مباريات)`,
+                    body: topAr,
+                  }
+                : lang === "fr"
+                ? {
+                    title: `Programme football du jour (${todayFixtures.length} matchs)`,
+                    body: topEn,
+                  }
+                : {
+                    title: `Today's Football Schedule (${todayFixtures.length} matches)`,
+                    body: topEn,
+                  },
             deepLinkType: "LIVE_MATCHES",
             deepLinkId: todayKey,
           });
@@ -229,32 +263,118 @@ Deno.serve(async (req) => {
             dedupePrefix: `lineups_${fx.id}`,
             title: `Starting Lineups Confirmed: ${fx.home_team_name} vs ${fx.away_team_name}`,
             body: `Verified Starting XI & formations are out for ${fx.competition_name}.`,
+            localize: (lang) =>
+              lang === "ar"
+                ? {
+                    title: `التشكيلة الرسمية: ${fx.home_team_name} ضد ${fx.away_team_name}`,
+                    body: `تم إعلان التشكيلة الأساسية والتشكيل لمباراة ${fx.competition_name}.`,
+                  }
+                : lang === "fr"
+                ? {
+                    title: `Compos officielles : ${fx.home_team_name} vs ${fx.away_team_name}`,
+                    body: `Les titulaires et formations sont confirmés pour ${fx.competition_name}.`,
+                  }
+                : {
+                    title: `Starting Lineups Confirmed: ${fx.home_team_name} vs ${fx.away_team_name}`,
+                    body: `Verified Starting XI & formations are out for ${fx.competition_name}.`,
+                  },
             deepLinkType: "MATCH_LINEUPS",
             deepLinkId: fx.id,
           });
           summary.lineupAlertsSent += res.sent;
         }
 
-        if (autoEnabled.get("highlights") !== false && fx.status === "FINISHED") {
+        if (fx.status === "FINISHED") {
           const highlights = Array.isArray(sum?.highlights) ? sum.highlights : [];
-          if (highlights.length > 0) {
-            const scoreStr = fx.home_score != null && fx.away_score != null
-              ? `${fx.home_score}-${fx.away_score}`
-              : "FT";
+          const scoreStr = fx.home_score != null && fx.away_score != null
+            ? `${fx.home_score}-${fx.away_score}`
+            : "FT";
+          if (autoEnabled.get("highlights") !== false && highlights.length > 0) {
             const res = await dispatchPushToUsers(supabase, {
               userIds: followers,
               categoryKey: "highlights",
               dedupePrefix: `highlights_${fx.id}`,
               title: `Match Highlights: ${fx.home_team_name} ${scoreStr} ${fx.away_team_name}`,
               body: `Official match highlights are ready to watch in Beyond.`,
+              localize: (lang) =>
+                lang === "ar"
+                  ? {
+                      title: `ملخص المباراة: ${fx.home_team_name} ${scoreStr} ${fx.away_team_name}`,
+                      body: `ملخص المباراة الرسمي جاهز للمشاهدة في بيوند.`,
+                    }
+                  : lang === "fr"
+                  ? {
+                      title: `Résumé du match : ${fx.home_team_name} ${scoreStr} ${fx.away_team_name}`,
+                      body: `Les temps forts officiels sont disponibles sur Beyond.`,
+                    }
+                  : {
+                      title: `Match Highlights: ${fx.home_team_name} ${scoreStr} ${fx.away_team_name}`,
+                      body: `Official match highlights are ready to watch in Beyond.`,
+                    },
               deepLinkType: "MATCH_HIGHLIGHTS",
               deepLinkId: fx.id,
             });
             summary.highlightsAlertsSent += res.sent;
+          } else if (autoEnabled.get("live_events") !== false) {
+            const res = await dispatchPushToUsers(supabase, {
+              userIds: followers,
+              categoryKey: "live_events",
+              dedupePrefix: `ft_${fx.id}`,
+              title: `Full Time: ${fx.home_team_name} ${scoreStr} ${fx.away_team_name}`,
+              body: `${fx.competition_name} · Match summary & highlights ready.`,
+              localize: (lang) =>
+                lang === "ar"
+                  ? {
+                      title: `نهاية المباراة: ${fx.home_team_name} ${scoreStr} ${fx.away_team_name}`,
+                      body: `${fx.competition_name} · انتهت المباراة وملخص الأهداف جاهز.`,
+                    }
+                  : lang === "fr"
+                  ? {
+                      title: `Score final : ${fx.home_team_name} ${scoreStr} ${fx.away_team_name}`,
+                      body: `${fx.competition_name} · Résumé et temps forts disponibles.`,
+                    }
+                  : {
+                      title: `Full Time: ${fx.home_team_name} ${scoreStr} ${fx.away_team_name}`,
+                      body: `${fx.competition_name} · Match summary & highlights ready.`,
+                    },
+              deepLinkType: "MATCH",
+              deepLinkId: fx.id,
+            });
+            summary.liveAlertsSent += res.sent;
           }
         }
 
         if (autoEnabled.get("live_events") !== false && fx.status === "LIVE") {
+          const statusShort = String(fx.status_short ?? "").trim().toUpperCase();
+          if (statusShort === "HT") {
+            const scoreStr = `${fx.home_score ?? 0}-${fx.away_score ?? 0}`;
+            const res = await dispatchPushToUsers(supabase, {
+              userIds: followers,
+              categoryKey: "live_events",
+              dedupePrefix: `ht_${fx.id}`,
+              title: `Half Time: ${fx.home_team_name} ${scoreStr} ${fx.away_team_name}`,
+              body: `${fx.competition_name} · Half-time break.`,
+              localize: (lang) =>
+                lang === "ar"
+                  ? {
+                      title: `نهاية الشوط الأول: ${fx.home_team_name} ${scoreStr} ${fx.away_team_name}`,
+                      body: `${fx.competition_name} · استراحة ما بين الشوطين.`,
+                    }
+                  : lang === "fr"
+                  ? {
+                      title: `Mi-temps : ${fx.home_team_name} ${scoreStr} ${fx.away_team_name}`,
+                      body: `${fx.competition_name} · Pause à la mi-temps.`,
+                    }
+                  : {
+                      title: `Half Time: ${fx.home_team_name} ${scoreStr} ${fx.away_team_name}`,
+                      body: `${fx.competition_name} · Half-time break.`,
+                    },
+              deepLinkType: "MATCH",
+              deepLinkId: fx.id,
+            });
+            summary.liveAlertsSent += res.sent;
+          }
+
           const plays = Array.isArray(det.plays_json?.plays) ? det.plays_json.plays : [];
           const importantGoalOrCard = plays.filter((pl: any) => {
             const t = String(pl?.type?.text ?? pl?.text ?? "").toLowerCase();
@@ -264,12 +384,34 @@ Deno.serve(async (req) => {
           if (importantGoalOrCard) {
             const evtId = String(importantGoalOrCard?.id ?? importantGoalOrCard?.clock?.displayValue ?? "evt");
             const evtText = String(importantGoalOrCard?.text ?? importantGoalOrCard?.type?.text ?? "Match update");
+            const lowerEvt = evtText.toLowerCase();
+            const isRedCard = lowerEvt.includes("red card");
+            const scoreTitle = `${fx.home_team_name} ${fx.home_score ?? 0}-${fx.away_score ?? 0} ${fx.away_team_name}`;
             const res = await dispatchPushToUsers(supabase, {
               userIds: followers,
               categoryKey: "live_events",
               dedupePrefix: `live_${fx.id}_${evtId}`,
-              title: `${fx.home_team_name} ${fx.home_score ?? 0}-${fx.away_score ?? 0} ${fx.away_team_name}`,
+              title: scoreTitle,
               body: evtText,
+              localize: (lang) =>
+                lang === "ar"
+                  ? {
+                      title: isRedCard
+                        ? `بطاقة حمراء · ${scoreTitle}`
+                        : `هدف! ${scoreTitle}`,
+                      body: `${fx.competition_name} · ${isRedCard ? "بطاقة حمراء في المباراة" : "تحديث مباشر للمباراة"}`,
+                    }
+                  : lang === "fr"
+                  ? {
+                      title: isRedCard
+                        ? `Carton rouge · ${scoreTitle}`
+                        : `But ! ${scoreTitle}`,
+                      body: `${fx.competition_name} · ${isRedCard ? "Carton rouge signalé" : "Mise à jour en direct"}`,
+                    }
+                  : {
+                      title: scoreTitle,
+                      body: evtText,
+                    },
               deepLinkType: "MATCH",
               deepLinkId: fx.id,
             });
@@ -296,6 +438,27 @@ Deno.serve(async (req) => {
         body: mr.seasonEpisodeLabel
           ? `${mr.seasonEpisodeLabel} is now available to stream on Beyond.`
           : `Now available on Beyond. Tap to open.`,
+        localize: (lang) =>
+          lang === "ar"
+            ? {
+                title: mediaType === "TV_SHOW" ? `حلقة جديدة: ${mr.title}` : `فيلم جديد متاح: ${mr.title}`,
+                body: mr.seasonEpisodeLabel
+                  ? `${mr.seasonEpisodeLabel} متاح الآن للمشاهدة على بيوند.`
+                  : `متاح الآن على بيوند. اضغط للفتح.`,
+              }
+            : lang === "fr"
+            ? {
+                title: mediaType === "TV_SHOW" ? `Nouvel épisode : ${mr.title}` : `Nouveau film disponible : ${mr.title}`,
+                body: mr.seasonEpisodeLabel
+                  ? `${mr.seasonEpisodeLabel} est maintenant disponible sur Beyond.`
+                  : `Maintenant disponible sur Beyond. Appuyez pour ouvrir.`,
+              }
+            : {
+                title: mediaType === "TV_SHOW" ? `New Episode: ${mr.title}` : `New Movie Available: ${mr.title}`,
+                body: mr.seasonEpisodeLabel
+                  ? `${mr.seasonEpisodeLabel} is now available to stream on Beyond.`
+                  : `Now available on Beyond. Tap to open.`,
+              },
         deepLinkType: mediaType === "TV_SHOW" ? "TV_SHOW" : "MOVIE",
         deepLinkId: String(mr.mediaId),
       });

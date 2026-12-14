@@ -2536,5 +2536,12 @@ class UserPreferencesStore(context: Context) {
         private const val PREFS_NAME = "beyond_user_preferences"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_APP_LANGUAGE = "app_language"
+
+        fun currentLanguage(context: Context): AppLanguage {
+            val raw = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_APP_LANGUAGE, AppLanguage.EN.name)
+            return AppLanguage.entries.firstOrNull { it.name == raw } ?: AppLanguage.EN
+        }
     }
 }

@@ -469,9 +469,18 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAppLanguage(language: AppLanguage) {
         preferencesStore.setAppLanguage(language)
-        if (_currentUser.value != null) {
-            viewModelScope.launch {
-                socialRepository.syncAccountPreferences(themeMode.value, language)
+        runCatching {
+            com.example.beyond.notifications.BeyondFirebaseMessagingService
+                .refreshAllLocalizedChannels(getApplication())
+            com.example.reminders.ReleaseReminderManager.ensureChannel(getApplication())
+        }
+        viewModelScope.launch {
+            if (_currentUser.value != null) {
+                runCatching { socialRepository.syncAccountPreferences(themeMode.value, language) }
+                runCatching {
+                    com.example.beyond.business.BeyondBusinessRepository(getApplication())
+                        .syncLanguagePreference(language)
+                }
             }
         }
     }

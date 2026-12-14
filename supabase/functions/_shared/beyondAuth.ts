@@ -227,8 +227,11 @@ async function allocateUniqueReferralCode(
 export async function ensureBeyondUserRecord(
   supabase: SupabaseClient,
   verified: VerifiedUser,
-  meta?: { countryCode?: string; timezone?: string; handle?: string }
+  meta?: { countryCode?: string; timezone?: string; handle?: string; language?: string }
 ): Promise<any> {
+  const normalizedLang = ["ar", "fr", "en"].includes(String(meta?.language ?? "").toLowerCase())
+    ? String(meta?.language).toLowerCase()
+    : undefined;
   const { data: existing } = await supabase
     .from("beyond_users")
     .select("*")
@@ -272,6 +275,7 @@ export async function ensureBeyondUserRecord(
     await supabase.from("beyond_notification_preferences").upsert({
       user_id: verified.userId,
       timezone: meta?.timezone || "UTC",
+      ...(normalizedLang ? { preferred_language: normalizedLang } : {}),
       updated_at: nowIso,
     }, { onConflict: "user_id" });
 
@@ -313,10 +317,18 @@ export async function ensureBeyondUserRecord(
     .select("*")
     .single();
 
-  if (meta?.timezone) {
+  if (meta?.timezone || normalizedLang) {
     await supabase
       .from("beyond_notification_preferences")
-      .upsert({ user_id: verified.userId, timezone: meta.timezone, updated_at: nowIso }, { onConflict: "user_id" });
+      .upsert(
+        {
+          user_id: verified.userId,
+          ...(meta?.timezone ? { timezone: meta.timezone } : {}),
+          ...(normalizedLang ? { preferred_language: normalizedLang } : {}),
+          updated_at: nowIso,
+        },
+        { onConflict: "user_id" }
+      );
   }
 
   return updated ?? existing;

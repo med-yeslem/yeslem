@@ -77,6 +77,15 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
 
     private val safeCoroutineHandler = CoroutineExceptionHandler { _, _ -> }
     private var matchDetailJob: Job? = null
+    @Volatile
+    private var lastNotificationSyncAtMs: Long = 0L
+
+    private fun triggerNotificationSyncThrottled(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastNotificationSyncAtMs) < 25_000L) return
+        lastNotificationSyncAtMs = now
+        com.example.beyond.notifications.BeyondNotificationSyncWorker.enqueueImmediate(getApplication())
+    }
 
     private fun launchSafely(block: suspend CoroutineScope.() -> Unit): Job {
         return viewModelScope.launch(safeCoroutineHandler) {
@@ -919,6 +928,7 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
             }
             footballRepository.refreshFixturesForDate(MatchDateFilter.TODAY, forceRefresh = false)
             footballRepository.refreshLiveFixtures(forceRefresh = false)
+            triggerNotificationSyncThrottled(force = false)
             runCatching { com.example.widget.BeyondWidgetHelpers.requestAllUpdates(getApplication()) }
             delay(startupCfg.staggerStartupDelayMs)
             val (daysLoaded, hasMore) = footballRepository.loadPreviousFixtureDays(
@@ -1079,6 +1089,7 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
         launchSafely {
             footballRepository.refreshFixturesForDate(MatchDateFilter.TODAY, forceRefresh = false)
             footballRepository.refreshLiveFixtures(forceRefresh = false)
+            triggerNotificationSyncThrottled(force = false)
             val (daysLoaded, hasMore) = footballRepository.loadPreviousFixtureDays(
                 currentDaysBack = 0,
                 batchDays = 3
@@ -1220,6 +1231,7 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
         if (next) {
             launchSafely {
                 footballRepository.refreshLiveFixtures(forceRefresh = true)
+                triggerNotificationSyncThrottled(force = true)
             }
         }
     }
@@ -1250,6 +1262,7 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
             if (liveOnly) {
                 launchSafely {
                     footballRepository.refreshLiveFixtures(forceRefresh = true)
+                    triggerNotificationSyncThrottled(force = true)
                 }
             }
         }
@@ -1302,6 +1315,9 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
                         if (_selectedMatchId.value == match.id) {
                             _matchDetailBundle.value = bundle
                             launchSafely { enrichMatchBundlePortraits(match, bundle) }
+                        }
+                        if (bundle.homeLineup != null || bundle.awayLineup != null) {
+                            triggerNotificationSyncThrottled(force = false)
                         }
                     },
                     onFailure = { err ->
@@ -1897,6 +1913,7 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
                 iptvRepository.refreshAllEnabledProviders()
                 epgRepository.refreshForBackgroundMatching()
                 refreshDirectoryPage(reset = true)
+                triggerNotificationSyncThrottled(force = true)
                 _statusMessage.value = "Live schedules and multi-repo channels refreshed"
             } catch (ce: CancellationException) {
                 throw ce
@@ -1936,6 +1953,7 @@ class LiveViewModel(application: Application) : AndroidViewModel(application) {
                 footballRepository.refreshFixturesForDate(_dateFilter.value, forceRefresh = true)
                 footballRepository.refreshLiveFixtures(forceRefresh = true)
                 footballRepository.refreshUpcomingTwoMonths(forceRefresh = true)
+                triggerNotificationSyncThrottled(force = true)
                 _statusMessage.value = "Synced football fixtures"
             } catch (ce: CancellationException) {
                 throw ce

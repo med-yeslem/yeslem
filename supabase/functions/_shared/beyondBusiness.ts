@@ -441,6 +441,72 @@ function isInsideQuietHours(hourLocal: number, startHour: number, endHour: numbe
   return hourLocal >= startHour || hourLocal < endHour;
 }
 
+export type BeyondPushLanguage = "en" | "ar" | "fr";
+
+export function normalizePushLanguage(raw: unknown): BeyondPushLanguage {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (s === "ar" || s === "fr") return s;
+  return "en";
+}
+
+export function channelIdForCategory(categoryKey: string): string {
+  switch (categoryKey) {
+    case "match_reminders":
+    case "morning_schedule":
+    case "lineups":
+    case "highlights":
+    case "live_events":
+      return "beyond_football_alerts";
+    case "new_movies":
+    case "new_tv_shows":
+    case "recommendations":
+      return "beyond_media_alerts";
+    default:
+      return "beyond_general_alerts";
+  }
+}
+
+function localizeCommonPushCopy(
+  title: string,
+  body: string,
+  lang: BeyondPushLanguage
+): { title: string; body: string } {
+  if (lang === "en") return { title, body };
+  const t = title.trim();
+  const b = body.trim();
+  if (lang === "ar") {
+    const exactTitleMap: Record<string, string> = {
+      "Subscription Approved": "تمت الموافقة على الاشتراك",
+      "Beyond Premium Activated": "تم تفعيل اشتراك بيوند بريميوم",
+      "Payment Rejected": "تم رفض إيصال الدفع",
+      "More Payment Proof Needed": "مطلوب إثبات دفع إضافي",
+      "Referral Reward Credited!": "تمت إضافة مكافأة الإحالة!",
+      "Premium Code Redeemed!": "تم تفعيل كود بريميوم!",
+    };
+    const localizedTitle = exactTitleMap[t] ?? t;
+    let localizedBody = b;
+    if (/verified by Beyond/i.test(b)) {
+      localizedBody = b.replace(
+        /verified by Beyond\.?/i,
+        "تم التحقق من الدفع وتفعيل اشتراكك في بيوند."
+      );
+    } else if (/payment was rejected/i.test(b)) {
+      localizedBody = "تم رفض إيصال الدفع. افتح بيوند لمراجعة الملاحظة أو إعادة الرفع.";
+    }
+    return { title: localizedTitle, body: localizedBody };
+  }
+  // French fallback
+  const exactTitleFr: Record<string, string> = {
+    "Subscription Approved": "Abonnement approuvé",
+    "Beyond Premium Activated": "Beyond Premium activé",
+    "Payment Rejected": "Paiement refusé",
+    "More Payment Proof Needed": "Justificatif supplémentaire requis",
+    "Referral Reward Credited!": "Récompense de parrainage créditée !",
+    "Premium Code Redeemed!": "Code Premium activé !",
+  };
+  return { title: exactTitleFr[t] ?? t, body };
+}
+
 export async function dispatchPushToUsers(
   supabase: SupabaseClient,
   opts: {
@@ -452,11 +518,12 @@ export async function dispatchPushToUsers(
     deepLinkType: string;
     deepLinkId?: string;
     bypassPreferences?: boolean;
+    localize?: (lang: BeyondPushLanguage) => { title: string; body: string };
   }
-): Promise<{ sent: number; skipped: number; failed: number; fcmConfigured: boolean }> {
+): Promise<{ sent: number; queued: number; deliveredTotal: number; skipped: number; failed: number; fcmConfigured: boolean }> {
   const uniqueUsers = Array.from(new Set(opts.userIds.filter(Boolean)));
   if (uniqueUsers.length === 0) {
-    return { sent: 0, skipped: 0, failed: 0, fcmConfigured: false };
+    return { sent: 0, queued: 0, deliveredTotal: 0, skipped: 0, failed: 0, fcmConfigured: false };
   }
 
   const [{ data: prefsRows }, { data: tokensRows }] = await Promise.all([
@@ -473,6 +540,7 @@ export async function dispatchPushToUsers(
   }
 
   const fcmAuth = await getFcmOAuthToken();
+  const channelId = channelIdForCategory(opts.categoryKey);
   let sent = 0;
   let queued = 0;
   let skipped = 0;
@@ -508,7 +576,7 @@ export async function dispatchPushToUsers(
         opts.categoryKey === "morning_schedule" ? pref.morning_schedule !== false :
         opts.categoryKey === "lineups" ? pref.lineup_alerts !== false :
         opts.categoryKey === "highlights" ? pref.highlights_alerts !== false :
-        opts.categoryKey === "live_events" ? (pref.live_goals_cards === true || pref.live_halftime_fulltime === true) :
+        opts.categoryKey === "live_events" ? (pref.live_goals_cards !== false || pref.live_halftime_fulltime !== false) :
         true;
 
       if (!categoryEnabled) {
@@ -536,14 +604,21 @@ export async function dispatchPushToUsers(
     }
 
     const userTokens = tokensByUser.get(userId) ?? [];
+    const userLang = normalizePushLanguage(pref?.preferred_language ?? userTokens[0]?.preferred_language);
+    const localized = opts.localize
+      ? opts.localize(userLang)
+      : localizeCommonPushCopy(opts.title, opts.body, userLang);
+    const msgTitle = localized.title || opts.title;
+    const msgBody = localized.body || opts.body;
+
     if (userTokens.length === 0 || !fcmAuth) {
       // Persist in-app/offline queue row so target device displays real system notification as soon as it syncs online
       const { error: queueErr } = await supabase.from("beyond_notification_history").insert({
         user_id: userId,
         category_key: opts.categoryKey,
         dedupe_key: dedupeKey,
-        title: opts.title,
-        body: opts.body,
+        title: msgTitle,
+        body: msgBody,
         deep_link_type: opts.deepLinkType,
         deep_link_id: opts.deepLinkId ?? null,
         status: userTokens.length === 0 ? "IN_APP_QUEUED" : "FCM_UNCONFIGURED",
@@ -571,20 +646,21 @@ export async function dispatchPushToUsers(
             message: {
               token: tokenRow.fcm_token,
               notification: {
-                title: opts.title,
-                body: opts.body,
+                title: msgTitle,
+                body: msgBody,
               },
               data: {
                 beyond_notif_type: opts.deepLinkType,
                 beyond_notif_target_id: opts.deepLinkId ?? "",
                 beyond_notif_category: opts.categoryKey,
-                title: opts.title,
-                body: opts.body,
+                beyond_notif_lang: userLang,
+                title: msgTitle,
+                body: msgBody,
               },
               android: {
                 priority: "high",
                 notification: {
-                  channel_id: "beyond_general_alerts",
+                  channel_id: channelId,
                 },
               },
             },
@@ -613,8 +689,8 @@ export async function dispatchPushToUsers(
         user_id: userId,
         category_key: opts.categoryKey,
         dedupe_key: dedupeKey,
-        title: opts.title,
-        body: opts.body,
+        title: msgTitle,
+        body: msgBody,
         deep_link_type: opts.deepLinkType,
         deep_link_id: opts.deepLinkId ?? null,
         status: "SENT",
@@ -625,8 +701,8 @@ export async function dispatchPushToUsers(
         user_id: userId,
         category_key: opts.categoryKey,
         dedupe_key: dedupeKey,
-        title: opts.title,
-        body: opts.body,
+        title: msgTitle,
+        body: msgBody,
         deep_link_type: opts.deepLinkType,
         deep_link_id: opts.deepLinkId ?? null,
         status: "IN_APP_QUEUED",

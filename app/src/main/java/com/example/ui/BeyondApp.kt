@@ -45,6 +45,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,6 +112,8 @@ import com.example.beyond.ui.PaywallRequiredDialog
 import com.example.beyond.ui.PromoAndAnnouncementsBanner
 import com.example.beyond.ui.SubscriptionAndBankilySheet
 import com.example.beyond.ui.admin.AdminDashboardScreen
+import com.example.beyond.website.BeyondFullScreenWebsitePortal
+import com.example.beyond.website.rememberWebsiteEngineController
 import com.example.live.data.models.LiveChannel
 import com.example.live.data.models.MatchHighlightClip
 import com.example.prefs.LocalAppStrings
@@ -181,6 +184,8 @@ fun BeyondApp(
     var dismissedUpdateDialog by remember { mutableStateOf(false) }
     var dismissedAnnouncementIds by remember { mutableStateOf(emptySet<String>()) }
     var activeWatchVideoSession by remember { mutableStateOf<ActiveVideoWatchSession?>(null) }
+    var isWebsitePortalFullScreen by rememberSaveable { mutableStateOf(false) }
+    val websitePortalController = rememberWebsiteEngineController()
     val touchpadBridge = remember { TvTouchpadInputBridge() }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -781,6 +786,7 @@ fun BeyondApp(
         val hasFullPageOverlay = activePlayerMedia != null ||
             activeLiveChannel != null ||
             activeWatchVideoSession != null ||
+            isWebsitePortalFullScreen ||
             activeMangaChapterId != null ||
             selectedMangaSummary != null ||
             isLiveSettingsOpen ||
@@ -1458,7 +1464,8 @@ fun BeyondApp(
                                 sectionsConfig = businessState.globalConfig.sectionsConfig,
                                 userWebsiteFgCode = userWebsiteFgCode,
                                 onSaveUserWebsiteFgCode = { code -> businessViewModel.saveUserWebsiteFgCode(code) },
-                                onClearUserWebsiteFgCode = { businessViewModel.clearUserWebsiteFgCode() }
+                                onClearUserWebsiteFgCode = { businessViewModel.clearUserWebsiteFgCode() },
+                                onOpenWebsitePortal = { isWebsitePortalFullScreen = true }
                             )
                         }
                         Screen.Anime -> {
@@ -1601,6 +1608,36 @@ fun BeyondApp(
             }
         }
         }
+        }
+
+        val portalWebsiteConfig = businessState.globalConfig.websiteIntegrationConfig
+        LaunchedEffect(portalWebsiteConfig.isLiveSectionVisible) {
+            if (!portalWebsiteConfig.isLiveSectionVisible && isWebsitePortalFullScreen) {
+                isWebsitePortalFullScreen = false
+            }
+        }
+        if (portalWebsiteConfig.isLiveSectionVisible && !isSuspendedNonAdmin && !isMaintenanceNonAdmin) {
+            val userWebsiteFgCode by businessViewModel.userWebsiteFgCode.collectAsState()
+            val effectivePortalFgCode = remember(
+                portalWebsiteConfig.allowUserFgCode,
+                portalWebsiteConfig.shareFgCodeWithUsers,
+                portalWebsiteConfig.fgCode,
+                userWebsiteFgCode
+            ) {
+                when {
+                    portalWebsiteConfig.allowUserFgCode && userWebsiteFgCode.isNotBlank() -> userWebsiteFgCode.trim()
+                    portalWebsiteConfig.shareFgCodeWithUsers && portalWebsiteConfig.fgCode.isNotBlank() -> portalWebsiteConfig.fgCode.trim()
+                    else -> ""
+                }
+            }
+            BeyondFullScreenWebsitePortal(
+                config = portalWebsiteConfig,
+                effectiveFgCode = effectivePortalFgCode,
+                isVisible = isWebsitePortalFullScreen,
+                isActiveLifecycleHost = isWebsitePortalFullScreen || currentRoute == Screen.Live.route,
+                controller = websitePortalController,
+                onExit = { isWebsitePortalFullScreen = false }
+            )
         }
 
         if (liveChannel != null && !isSuspendedNonAdmin && !isMaintenanceNonAdmin) {

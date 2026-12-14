@@ -479,6 +479,207 @@ object WebsiteTransformationBridge {
      * - Strips 3-line menus, sidebars (My Private Chat, TVs, Radio, Series, Sports, Settings), Download, Search, and Refresh.
      * - Protects <video>, <flt-platform-view>, and player <iframe> layers so videos always stay visible & playable.
      */
+    private fun buildNetworkHookJs(popupBlockEnabled: Boolean): String {
+        val blockPopupsLiteral = if (popupBlockEnabled) "true" else "false"
+        return """
+            if ($blockPopupsLiteral && !window.__beyondPopupPatched) {
+              window.__beyondPopupPatched = true;
+              window.open = function() { return null; };
+            }
+            if (!window.__beyondNetHooked) {
+              window.__beyondNetHooked = true;
+              var scheduleScan = function(ms) {
+                setTimeout(function() { if (window.__beyondRunScan) window.__beyondRunScan(); }, ms || 120);
+              };
+              var emitStreamIfMedia = function(u) {
+                if (!u || typeof u !== 'string') return;
+                var low = u.toLowerCase();
+                if (low.indexOf('.m3u8') >= 0 || low.indexOf('.mpd') >= 0 ||
+                    (low.indexOf('.mp4') >= 0 && low.indexOf('ad') < 0) ||
+                    low.indexOf('.ts?') >= 0 || low.endsWith('.ts')) {
+                  if (window.BeyondWebsiteBridge && window.BeyondWebsiteBridge.onStreamDetected) {
+                    window.BeyondWebsiteBridge.onStreamDetected(JSON.stringify({
+                      streamUrl: u,
+                      headers: { Referer: location.href }
+                    }));
+                  }
+                }
+              };
+              var forwardJsonPayload = function(urlStr, text) {
+                if (!text || text.length < 2 || text.length > 524288) return;
+                var c0 = text.trim().charAt(0);
+                if (c0 !== '{' && c0 !== '[') return;
+                if (window.BeyondWebsiteBridge && window.BeyondWebsiteBridge.onNetworkJsonCaptured) {
+                  window.BeyondWebsiteBridge.onNetworkJsonCaptured(String(urlStr || ''), text);
+                }
+              };
+              if (window.history) {
+                var origPush = history.pushState;
+                var origReplace = history.replaceState;
+                history.pushState = function() {
+                  var r = origPush.apply(this, arguments);
+                  scheduleScan(120);
+                  scheduleScan(550);
+                  return r;
+                };
+                history.replaceState = function() {
+                  var r = origReplace.apply(this, arguments);
+                  scheduleScan(120);
+                  return r;
+                };
+              }
+              window.addEventListener('popstate', function() { scheduleScan(120); });
+              window.addEventListener('hashchange', function() { scheduleScan(120); });
+              if (window.fetch) {
+                var origFetch = window.fetch;
+                window.fetch = function(input) {
+                  var urlStr = '';
+                  try {
+                    urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                    emitStreamIfMedia(urlStr);
+                  } catch (_) {}
+                  return origFetch.apply(this, arguments).then(function(resp) {
+                    try {
+                      var ct = (resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '').toLowerCase();
+                      if (ct.indexOf('json') >= 0 || ct.indexOf('text') >= 0 || ct === '') {
+                        resp.clone().text().then(function(bodyTxt) {
+                          forwardJsonPayload(urlStr, bodyTxt);
+                        }).catch(function() {});
+                      }
+                    } catch (_) {}
+                    scheduleScan(260);
+                    return resp;
+                  });
+                };
+              }
+              if (window.XMLHttpRequest) {
+                var origOpen = XMLHttpRequest.prototype.open;
+                XMLHttpRequest.prototype.open = function(method, url) {
+                  this.__beyondUrl = String(url || '');
+                  try { emitStreamIfMedia(this.__beyondUrl); } catch (_) {}
+                  this.addEventListener('load', function() {
+                    try {
+                      var rt = this.responseType || '';
+                      if ((!rt || rt === 'text') && this.responseText) {
+                        forwardJsonPayload(this.__beyondUrl, this.responseText);
+                      } else if (rt === 'json' && this.response) {
+                        forwardJsonPayload(this.__beyondUrl, JSON.stringify(this.response));
+                      } else if (rt === 'arraybuffer' && this.response && typeof TextDecoder !== 'undefined') {
+                        var decoded = new TextDecoder('utf-8').decode(new Uint8Array(this.response));
+                        forwardJsonPayload(this.__beyondUrl, decoded);
+                      } else if (rt === 'blob' && this.response && this.response.text) {
+                        var blobUrlRef = this.__beyondUrl;
+                        this.response.text().then(function(blobTxt) {
+                          forwardJsonPayload(blobUrlRef, blobTxt);
+                        }).catch(function() {});
+                      }
+                    } catch (_) {}
+                  });
+                  this.addEventListener('loadend', function() { scheduleScan(260); });
+                  return origOpen.apply(this, arguments);
+                };
+              }
+            }
+        """.trimIndent()
+    }
+
+    fun buildPausePortalMediaScript(): String {
+        return """
+            (function() {
+              try {
+                var pauseInRoot = function(root) {
+                  var r = root || document;
+                  if (r.querySelectorAll) {
+                    r.querySelectorAll('video, audio').forEach(function(m) {
+                      try { m.pause(); } catch (_) {}
+                    });
+                    r.querySelectorAll('*').forEach(function(el) {
+                      if (el.shadowRoot) pauseInRoot(el.shadowRoot);
+                    });
+                  }
+                };
+                pauseInRoot(document);
+              } catch (_) {}
+            })();
+        """.trimIndent()
+    }
+
+    fun buildLightweightPortalScript(
+        fgCodeToApply: String?,
+        popupBlockEnabled: Boolean
+    ): String {
+        val escapedFg = JSONObject.quote(fgCodeToApply.orEmpty())
+        val blockPopupsLiteral = if (popupBlockEnabled) "true" else "false"
+        return """
+            (function() {
+              try {
+                if ($blockPopupsLiteral && !window.__beyondPopupPatched) {
+                  window.__beyondPopupPatched = true;
+                  window.open = function() { return null; };
+                }
+
+                // Allow embedded player iframes & HTML5 video smooth inline/fullscreen playback
+                var prepMedia = function(root) {
+                  var r = root || document;
+                  if (!r.querySelectorAll) return;
+                  r.querySelectorAll('iframe').forEach(function(ifr) {
+                    if (!ifr.hasAttribute('allowfullscreen')) ifr.setAttribute('allowfullscreen', 'true');
+                  });
+                  r.querySelectorAll('video').forEach(function(v) {
+                    if (!v.hasAttribute('playsinline')) v.setAttribute('playsinline', '');
+                  });
+                  r.querySelectorAll('*').forEach(function(el) {
+                    if (el.shadowRoot) prepMedia(el.shadowRoot);
+                  });
+                };
+                prepMedia(document);
+
+                // Optional one-shot FG Code auto-fill if admin/user configured a code
+                var fgCode = $escapedFg;
+                if (fgCode && window.__beyondLastFgCode !== fgCode) {
+                  var inputs = document.querySelectorAll('input, textarea');
+                  for (var i = 0; i < inputs.length; i++) {
+                    var inp = inputs[i];
+                    var t = (inp.type || 'text').toLowerCase();
+                    if (t === 'hidden' || t === 'submit' || t === 'checkbox' || t === 'radio' || t === 'search') continue;
+                    var hint = ((inp.name || '') + ' ' + (inp.id || '') + ' ' + (inp.placeholder || '') + ' ' + (inp.getAttribute('aria-label') || '')).toLowerCase();
+                    if (hint.indexOf('fg') >= 0 || hint.indexOf('code') >= 0 || hint.indexOf('pin') >= 0 || inputs.length === 1) {
+                      window.__beyondLastFgCode = fgCode;
+                      var proto = inp.tagName && inp.tagName.toLowerCase() === 'textarea'
+                        ? window.HTMLTextAreaElement.prototype
+                        : window.HTMLInputElement.prototype;
+                      var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+                      if (setter && setter.set) {
+                        setter.set.call(inp, fgCode);
+                      } else {
+                        inp.value = fgCode;
+                      }
+                      inp.dispatchEvent(new Event('input', { bubbles: true }));
+                      inp.dispatchEvent(new Event('change', { bubbles: true }));
+                      var form = inp.closest ? inp.closest('form') : null;
+                      var btn = form ? form.querySelector('button[type="submit"], button, input[type="submit"]') : null;
+                      if (btn) btn.click();
+                      else if (form) form.submit();
+                      break;
+                    }
+                  }
+                }
+              } catch (_) {}
+            })();
+        """.trimIndent()
+    }
+
+    fun buildEarlyBootstrapScript(popupBlockEnabled: Boolean): String {
+        val netHook = buildNetworkHookJs(popupBlockEnabled)
+        return """
+            (function() {
+              try {
+                $netHook
+              } catch (_) {}
+            })();
+        """.trimIndent()
+    }
+
     fun buildExtractionAndSanitizationScript(
         fgCodeToApply: String?,
         adBlockEnabled: Boolean,
@@ -487,6 +688,7 @@ object WebsiteTransformationBridge {
         val escapedFg = JSONObject.quote(fgCodeToApply.orEmpty())
         val blockAdsLiteral = if (adBlockEnabled) "true" else "false"
         val blockPopupsLiteral = if (popupBlockEnabled) "true" else "false"
+        val netHook = buildNetworkHookJs(popupBlockEnabled)
         return """
             (function() {
               try {
@@ -498,10 +700,7 @@ object WebsiteTransformationBridge {
                 window.__beyondElementMap = window.__beyondElementMap || {};
                 window.__beyondCoordMap = window.__beyondCoordMap || {};
 
-                if ($blockPopupsLiteral && !window.__beyondPopupPatched) {
-                  window.__beyondPopupPatched = true;
-                  window.open = function() { return null; };
-                }
+                $netHook
 
                 // Deep Shadow DOM + document selector helper (needed for Flutter Web <flt-glass-pane>)
                 var collectDeepNodes = function(selector, rootNode, outList) {
@@ -522,93 +721,6 @@ object WebsiteTransformationBridge {
                   } catch (_) {}
                   return out;
                 };
-
-                // Hook SPA history routing + fetch/XHR response bodies once
-                if (!window.__beyondNetHooked) {
-                  window.__beyondNetHooked = true;
-                  var scheduleScan = function(ms) {
-                    setTimeout(function() { if (window.__beyondRunScan) window.__beyondRunScan(); }, ms || 120);
-                  };
-                  var emitStreamIfMedia = function(u) {
-                    if (!u || typeof u !== 'string') return;
-                    var low = u.toLowerCase();
-                    if (low.indexOf('.m3u8') >= 0 || low.indexOf('.mpd') >= 0 ||
-                        (low.indexOf('.mp4') >= 0 && low.indexOf('ad') < 0) ||
-                        low.indexOf('.ts?') >= 0 || low.endsWith('.ts')) {
-                      if (window.BeyondWebsiteBridge && window.BeyondWebsiteBridge.onStreamDetected) {
-                        window.BeyondWebsiteBridge.onStreamDetected(JSON.stringify({
-                          streamUrl: u,
-                          headers: { Referer: location.href }
-                        }));
-                      }
-                    }
-                  };
-                  var forwardJsonPayload = function(urlStr, text) {
-                    if (!text || text.length < 2 || text.length > 524288) return;
-                    var c0 = text.trim().charAt(0);
-                    if (c0 !== '{' && c0 !== '[') return;
-                    if (window.BeyondWebsiteBridge && window.BeyondWebsiteBridge.onNetworkJsonCaptured) {
-                      window.BeyondWebsiteBridge.onNetworkJsonCaptured(String(urlStr || ''), text);
-                    }
-                  };
-                  if (window.history) {
-                    var origPush = history.pushState;
-                    var origReplace = history.replaceState;
-                    history.pushState = function() {
-                      var r = origPush.apply(this, arguments);
-                      scheduleScan(120);
-                      scheduleScan(550);
-                      return r;
-                    };
-                    history.replaceState = function() {
-                      var r = origReplace.apply(this, arguments);
-                      scheduleScan(120);
-                      return r;
-                    };
-                  }
-                  window.addEventListener('popstate', function() { scheduleScan(120); });
-                  window.addEventListener('hashchange', function() { scheduleScan(120); });
-                  if (window.fetch) {
-                    var origFetch = window.fetch;
-                    window.fetch = function(input) {
-                      var urlStr = '';
-                      try {
-                        urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-                        emitStreamIfMedia(urlStr);
-                      } catch (_) {}
-                      return origFetch.apply(this, arguments).then(function(resp) {
-                        try {
-                          var ct = (resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '').toLowerCase();
-                          if (ct.indexOf('json') >= 0 || ct.indexOf('text') >= 0 || ct === '') {
-                            resp.clone().text().then(function(bodyTxt) {
-                              forwardJsonPayload(urlStr, bodyTxt);
-                            }).catch(function() {});
-                          }
-                        } catch (_) {}
-                        scheduleScan(260);
-                        return resp;
-                      });
-                    };
-                  }
-                  if (window.XMLHttpRequest) {
-                    var origOpen = XMLHttpRequest.prototype.open;
-                    XMLHttpRequest.prototype.open = function(method, url) {
-                      this.__beyondUrl = String(url || '');
-                      try { emitStreamIfMedia(this.__beyondUrl); } catch (_) {}
-                      this.addEventListener('load', function() {
-                        try {
-                          if ((!this.responseType || this.responseType === 'text') && this.responseText) {
-                            forwardJsonPayload(this.__beyondUrl, this.responseText);
-                          } else if (this.responseType === 'json' && this.response) {
-                            forwardJsonPayload(this.__beyondUrl, JSON.stringify(this.response));
-                          }
-                        } catch (_) {}
-                      });
-                      this.addEventListener('loadend', function() { scheduleScan(260); });
-                      return origOpen.apply(this, arguments);
-                    };
-                  }
-                }
 
                 // Pure Beyond Black / Gray / White Skin CSS (never paints over <video>, <canvas>, or <flt-platform-view>)
                 var buildCssText = function() {
@@ -689,7 +801,11 @@ object WebsiteTransformationBridge {
                     '  background: #1E2128 !important;',
                     '  padding: 4px !important;',
                     '}',
-                    'video, [data-beyond-video-target="1"] {',
+                    'video {',
+                    '  visibility: visible !important;',
+                    '  opacity: 1 !important;',
+                    '}',
+                    '[data-beyond-video-target="1"] {',
                     '  visibility: visible !important;',
                     '  opacity: 1 !important;',
                     '  display: block !important;',
@@ -841,23 +957,25 @@ object WebsiteTransformationBridge {
                     window._flutter
                   );
 
-                  // Automatically activate Flutter Semantics so <flt-semantics> exposes UI tree & buttons
+                  // Automatically activate Flutter Semantics once flt-semantics-placeholder mounts
                   var semNodes = collectDeepNodes('flt-semantics');
                   if (isFlutter && semNodes.length === 0) {
+                    var placeholders = collectDeepNodes('flt-semantics-placeholder, [aria-label="Enable accessibility"]');
                     var now = Date.now();
                     var wakeCount = window.__beyondSemWakeCount || 0;
-                    if (wakeCount < 6 && (!window.__beyondSemWokenAt || now - window.__beyondSemWokenAt > 900)) {
+                    if (placeholders.length > 0 && wakeCount < 12 && (!window.__beyondSemWokenAt || now - window.__beyondSemWokenAt > 750)) {
                       window.__beyondSemWokenAt = now;
                       window.__beyondSemWakeCount = wakeCount + 1;
-                      var placeholders = collectDeepNodes('flt-semantics-placeholder');
-                      if (placeholders.length > 0) {
-                        var ph = placeholders[0];
-                        try { ph.focus(); } catch (_) {}
-                        try { ph.click(); } catch (_) {}
-                        try {
-                          ph.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                        } catch (_) {}
-                      }
+                      var ph = placeholders[0];
+                      try { ph.focus(); } catch (_) {}
+                      try { ph.click(); } catch (_) {}
+                      try {
+                        ph.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true, cancelable: true, view: window }));
+                      } catch (_) {}
+                      try {
+                        ph.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, composed: true, cancelable: true }));
+                        ph.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, composed: true, cancelable: true }));
+                      } catch (_) {}
                     }
                   }
 
@@ -970,7 +1088,11 @@ object WebsiteTransformationBridge {
                     if (cfg.fgToApply && window.__beyondLastFgCode !== cfg.fgToApply) {
                       if (!fgInput && semTextbox) {
                         // Clicking Flutter semantic textbox mounts its real <input> element
-                        try { semTextbox.focus(); semTextbox.click(); } catch (_) {}
+                        try { semTextbox.focus(); } catch (_) {}
+                        try { semTextbox.click(); } catch (_) {}
+                        try {
+                          semTextbox.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true, cancelable: true, view: window }));
+                        } catch (_) {}
                         setTimeout(function() { if (window.__beyondRunScan) window.__beyondRunScan(); }, 180);
                       } else if (fgInput) {
                         window.__beyondLastFgCode = cfg.fgToApply;
@@ -1006,7 +1128,10 @@ object WebsiteTransformationBridge {
                           if (!submitBtn && semBtns.length === 1) submitBtn = semBtns[0];
                         }
                         if (submitBtn) {
-                          submitBtn.click();
+                          try { submitBtn.click(); } catch (_) {}
+                          try {
+                            submitBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true, cancelable: true, view: window }));
+                          } catch (_) {}
                           fgSubmitted = true;
                           window.__beyondFgAlreadySubmitted = true;
                         } else if (form) {
@@ -1054,9 +1179,11 @@ object WebsiteTransformationBridge {
                       var semRole = (el.getAttribute('role') || '').toLowerCase();
                       var hasLabel = Boolean((el.getAttribute('aria-label') || el.innerText || '').trim());
                       if (!hasLabel) return;
-                      if (semRole === 'textbox' || semRole === 'heading' || semRole === 'img') {
-                        if (semRole === 'textbox') return;
-                      }
+                      if (semRole === 'textbox' || semRole === 'heading' || semRole === 'tab') return;
+                      var isInteractiveSem = semRole === 'button' || semRole === 'link' ||
+                        semRole === 'menuitem' || semRole === 'listitem' || semRole === 'option' ||
+                        el.hasAttribute('tabindex') || el.hasAttribute('onclick');
+                      if (!isInteractiveSem) return;
                       // Avoid parent wrapper flt-semantics containing sub-buttons
                       if (el.querySelector && el.querySelector('flt-semantics[role="button"]') && semRole !== 'button') return;
                     }

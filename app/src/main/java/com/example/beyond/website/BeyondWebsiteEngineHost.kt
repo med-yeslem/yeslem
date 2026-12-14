@@ -104,6 +104,11 @@ class BeyondWebsiteEngineController {
     var canGoBack by mutableStateOf(false)
         internal set
     var viewMode by mutableStateOf(WebsitePortalViewMode.BEYOND_CARDS)
+    var extractionSettledEmpty by mutableStateOf(false)
+        internal set
+    var userPinnedPortalMode by mutableStateOf(false)
+    var hasCustomFullscreen by mutableStateOf(false)
+        internal set
     var latestDetectedStreamUrl by mutableStateOf<String?>(null)
         internal set
     var latestDetectedHeaders by mutableStateOf<Map<String, String>>(emptyMap())
@@ -111,17 +116,25 @@ class BeyondWebsiteEngineController {
     internal var reloadToken by mutableIntStateOf(0)
     internal var backToken by mutableIntStateOf(0)
     internal var exitVideoStageToken by mutableIntStateOf(0)
+    internal var dismissCustomFullscreenToken by mutableIntStateOf(0)
     internal var pendingFgCodeApply by mutableStateOf<String?>(null)
     internal var triggerChannelRequest by mutableStateOf<WebsiteChannelItem?>(null)
 
     fun refresh() {
         errorMessage = null
+        extractionSettledEmpty = false
         phase = WebsiteEnginePhase.LOADING
         reloadToken++
     }
 
+    fun dismissCustomFullscreen() {
+        dismissCustomFullscreenToken++
+    }
+
     fun goBack() {
-        if (catalog.isVideoStageActive) {
+        if (hasCustomFullscreen) {
+            dismissCustomFullscreen()
+        } else if (catalog.isVideoStageActive) {
             exitVideoStage()
         } else {
             backToken++
@@ -130,6 +143,7 @@ class BeyondWebsiteEngineController {
 
     fun exitVideoStage() {
         catalog = catalog.copy(isVideoStageActive = false)
+        userPinnedPortalMode = false
         viewMode = WebsitePortalViewMode.BEYOND_CARDS
         exitVideoStageToken++
     }
@@ -144,6 +158,9 @@ class BeyondWebsiteEngineController {
         val merged = mergePortalCatalogs(dom, networkCatalog)
         catalog = merged
         errorMessage = null
+        if (merged.channels.isNotEmpty() || (merged.hasFgCodeInput && !merged.fgCodeSubmitted)) {
+            extractionSettledEmpty = false
+        }
         phase = if (merged.hasFgCodeInput && !merged.fgCodeSubmitted && merged.channels.isEmpty()) {
             WebsiteEnginePhase.FG_CODE_REQUIRED
         } else {
@@ -151,6 +168,8 @@ class BeyondWebsiteEngineController {
         }
         if (merged.isVideoStageActive) {
             viewMode = WebsitePortalViewMode.PORTAL
+        } else if (merged.channels.isNotEmpty() && !userPinnedPortalMode) {
+            viewMode = WebsitePortalViewMode.BEYOND_CARDS
         }
     }
 
@@ -170,8 +189,12 @@ class BeyondWebsiteEngineController {
             fgCodeSubmitted = catalog.fgCodeSubmitted,
             isVideoStageActive = catalog.isVideoStageActive
         )
+        extractionSettledEmpty = false
         errorMessage = null
         phase = WebsiteEnginePhase.READY
+        if (!catalog.isVideoStageActive && !userPinnedPortalMode) {
+            viewMode = WebsitePortalViewMode.BEYOND_CARDS
+        }
     }
 
     fun injectCatalogForTesting(extracted: WebsiteExtractedCatalog) {
@@ -258,7 +281,10 @@ fun BeyondWebsiteEngineHost(
     effectiveFgCode: String,
     controller: BeyondWebsiteEngineController,
     injectedTestCatalog: WebsiteExtractedCatalog? = null,
-    onWatchResolvedChannel: (LiveChannel) -> Unit,
+    onWatchResolvedChannel: (LiveChannel) -> Unit = {},
+    directPortalMode: Boolean = false,
+    isPortalVisible: Boolean = true,
+    isActiveLifecycleHost: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -300,7 +326,46 @@ fun BeyondWebsiteEngineHost(
             return@LaunchedEffect
         }
         if (injectedTestCatalog == null && controller.catalog.channels.isEmpty()) {
+            controller.extractionSettledEmpty = false
             controller.phase = WebsiteEnginePhase.LOADING
+        }
+    }
+
+    // Never trap the user on an infinite loading screen if a site stalls or renders CanvasKit without HTML channels
+    LaunchedEffect(
+        controller.phase,
+        controller.catalog.channels.isEmpty(),
+        controller.catalog.hasFgCodeInput,
+        controller.catalog.isVideoStageActive,
+        config.websiteUrl,
+        injectedTestCatalog,
+        directPortalMode
+    ) {
+        if (isRobolectric || injectedTestCatalog != null || !config.isLiveSectionVisible || urlError != null) {
+            return@LaunchedEffect
+        }
+        if (controller.phase == WebsiteEnginePhase.LOADING && controller.catalog.channels.isEmpty()) {
+            delay(10_000L)
+            if (controller.phase == WebsiteEnginePhase.LOADING) {
+                controller.phase = WebsiteEnginePhase.READY
+            }
+        } else if (!directPortalMode &&
+            controller.phase == WebsiteEnginePhase.READY &&
+            controller.catalog.channels.isEmpty() &&
+            !controller.catalog.hasFgCodeInput &&
+            !controller.catalog.isVideoStageActive &&
+            !controller.extractionSettledEmpty
+        ) {
+            delay(2_800L)
+            if (controller.catalog.channels.isEmpty() &&
+                !controller.catalog.hasFgCodeInput &&
+                !controller.catalog.isVideoStageActive
+            ) {
+                controller.extractionSettledEmpty = true
+                if (!controller.userPinnedPortalMode) {
+                    controller.viewMode = WebsitePortalViewMode.PORTAL
+                }
+            }
         }
     }
 
@@ -308,10 +373,65 @@ fun BeyondWebsiteEngineHost(
     var lastHandledBackToken by remember { mutableIntStateOf(0) }
     var lastHandledReloadToken by remember { mutableIntStateOf(0) }
     var lastHandledExitVideoToken by remember { mutableIntStateOf(0) }
+    var lastHandledDismissFullscreenToken by remember { mutableIntStateOf(0) }
     var loadedRootUrl by remember { mutableStateOf("") }
+    var hasInitialLoadSettled by remember { mutableStateOf(false) }
+    var previousPortalVisibility by remember { mutableStateOf(isPortalVisible) }
     var customFullscreenView by remember { mutableStateOf<View?>(null) }
     var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     var fullscreenContainerRef by remember { mutableStateOf<FrameLayout?>(null) }
+
+    LaunchedEffect(controller.dismissCustomFullscreenToken) {
+        if (controller.dismissCustomFullscreenToken > lastHandledDismissFullscreenToken) {
+            lastHandledDismissFullscreenToken = controller.dismissCustomFullscreenToken
+            fullscreenContainerRef?.apply {
+                removeAllViews()
+                visibility = View.GONE
+            }
+            runCatching { customViewCallback?.onCustomViewHidden() }
+            customFullscreenView = null
+            customViewCallback = null
+            controller.hasCustomFullscreen = false
+        }
+    }
+
+    LaunchedEffect(isPortalVisible, isActiveLifecycleHost, hasInitialLoadSettled, webViewRef) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        wv.visibility = if (isPortalVisible) View.VISIBLE else View.INVISIBLE
+        if (isPortalVisible) {
+            runCatching {
+                wv.onResume()
+                wv.resumeTimers()
+            }
+            if (controller.phase == WebsiteEnginePhase.ERROR && urlError == null) {
+                controller.refresh()
+            }
+        } else {
+            if (previousPortalVisibility) {
+                fullscreenContainerRef?.apply {
+                    removeAllViews()
+                    visibility = View.GONE
+                }
+                runCatching { customViewCallback?.onCustomViewHidden() }
+                customFullscreenView = null
+                customViewCallback = null
+                controller.hasCustomFullscreen = false
+                if (!isRobolectric) {
+                    wv.evaluateJavascript(WebsiteTransformationBridge.buildPausePortalMediaScript(), null)
+                }
+                runCatching { CookieManager.getInstance().flush() }
+            }
+            if (hasInitialLoadSettled && !isActiveLifecycleHost) {
+                runCatching { wv.onPause() }
+            } else {
+                runCatching {
+                    wv.onResume()
+                    wv.resumeTimers()
+                }
+            }
+        }
+        previousPortalVisibility = isPortalVisible
+    }
 
     LaunchedEffect(controller.backToken, webViewRef) {
         if (controller.backToken > lastHandledBackToken) {
@@ -416,18 +536,23 @@ fun BeyondWebsiteEngineHost(
         }
     }
 
-    LaunchedEffect(effectiveFgCode, controller.pendingFgCodeApply, webViewRef, config.adBlockEnabled, config.popupBlockEnabled) {
+    LaunchedEffect(effectiveFgCode, controller.pendingFgCodeApply, webViewRef, config.adBlockEnabled, config.popupBlockEnabled, directPortalMode) {
         val codeToApply = (controller.pendingFgCodeApply ?: effectiveFgCode).trim()
         val wv = webViewRef ?: return@LaunchedEffect
         if (!isRobolectric && config.isLiveSectionVisible && urlError == null) {
-            wv.evaluateJavascript(
+            val script = if (directPortalMode) {
+                WebsiteTransformationBridge.buildLightweightPortalScript(
+                    fgCodeToApply = codeToApply.takeIf { it.isNotBlank() },
+                    popupBlockEnabled = config.popupBlockEnabled
+                )
+            } else {
                 WebsiteTransformationBridge.buildExtractionAndSanitizationScript(
                     fgCodeToApply = codeToApply.takeIf { it.isNotBlank() },
                     adBlockEnabled = config.adBlockEnabled,
                     popupBlockEnabled = config.popupBlockEnabled
-                ),
-                null
-            )
+                )
+            }
+            wv.evaluateJavascript(script, null)
             controller.pendingFgCodeApply = null
         }
     }
@@ -493,12 +618,22 @@ fun BeyondWebsiteEngineHost(
                             javaScriptCanOpenWindowsAutomatically = !config.popupBlockEnabled
                         }
 
+                        visibility = if (isPortalVisible) View.VISIBLE else View.INVISIBLE
+
                         fun injectBeyondSkin(targetWebView: WebView?) {
-                            val script = WebsiteTransformationBridge.buildExtractionAndSanitizationScript(
-                                fgCodeToApply = (controller.pendingFgCodeApply ?: effectiveFgCode).takeIf { it.isNotBlank() },
-                                adBlockEnabled = config.adBlockEnabled,
-                                popupBlockEnabled = config.popupBlockEnabled
-                            )
+                            val fg = (controller.pendingFgCodeApply ?: effectiveFgCode).takeIf { it.isNotBlank() }
+                            val script = if (directPortalMode) {
+                                WebsiteTransformationBridge.buildLightweightPortalScript(
+                                    fgCodeToApply = fg,
+                                    popupBlockEnabled = config.popupBlockEnabled
+                                )
+                            } else {
+                                WebsiteTransformationBridge.buildExtractionAndSanitizationScript(
+                                    fgCodeToApply = fg,
+                                    adBlockEnabled = config.adBlockEnabled,
+                                    popupBlockEnabled = config.popupBlockEnabled
+                                )
+                            }
                             targetWebView?.evaluateJavascript(script, null)
                         }
 
@@ -577,6 +712,12 @@ fun BeyondWebsiteEngineHost(
                         webChromeClient = object : WebChromeClient() {
                             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                 controller.loadProgress = newProgress
+                                if (newProgress >= 15 && !directPortalMode) {
+                                    view?.evaluateJavascript(
+                                        WebsiteTransformationBridge.buildEarlyBootstrapScript(config.popupBlockEnabled),
+                                        null
+                                    )
+                                }
                                 if (newProgress >= 55) {
                                     injectBeyondSkin(view)
                                 }
@@ -613,6 +754,7 @@ fun BeyondWebsiteEngineHost(
                                 container.visibility = View.VISIBLE
                                 customFullscreenView = view
                                 customViewCallback = callback
+                                controller.hasCustomFullscreen = true
                             }
 
                             override fun onHideCustomView() {
@@ -623,6 +765,7 @@ fun BeyondWebsiteEngineHost(
                                 runCatching { customViewCallback?.onCustomViewHidden() }
                                 customFullscreenView = null
                                 customViewCallback = null
+                                controller.hasCustomFullscreen = false
                             }
                         }
 
@@ -685,8 +828,17 @@ fun BeyondWebsiteEngineHost(
                                 controller.errorMessage = null
                                 controller.loadProgress = 12
                                 controller.canGoBack = view?.canGoBack() == true
+                                if (controller.catalog.channels.isEmpty()) {
+                                    controller.extractionSettledEmpty = false
+                                }
                                 if (controller.phase != WebsiteEnginePhase.RESOLVING_CHANNEL) {
                                     controller.phase = WebsiteEnginePhase.LOADING
+                                }
+                                if (!directPortalMode) {
+                                    view?.evaluateJavascript(
+                                        WebsiteTransformationBridge.buildEarlyBootstrapScript(config.popupBlockEnabled),
+                                        null
+                                    )
                                 }
                             }
 
@@ -697,11 +849,18 @@ fun BeyondWebsiteEngineHost(
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 controller.loadProgress = 100
                                 controller.canGoBack = view?.canGoBack() == true
+                                hasInitialLoadSettled = true
                                 if (controller.phase == WebsiteEnginePhase.LOADING) {
                                     controller.phase = WebsiteEnginePhase.READY
                                 }
                                 runCatching { CookieManager.getInstance().flush() }
                                 injectBeyondSkin(view)
+                                if (!directPortalMode) {
+                                    coroutineScope.launch {
+                                        delay(900L)
+                                        injectBeyondSkin(view)
+                                    }
+                                }
                             }
 
                             override fun onReceivedError(
@@ -723,9 +882,11 @@ fun BeyondWebsiteEngineHost(
                     }
                 },
                 update = { wv ->
+                    wv.visibility = if (isPortalVisible) View.VISIBLE else View.INVISIBLE
                     wv.settings.setSupportMultipleWindows(!config.popupBlockEnabled)
                     wv.settings.javaScriptCanOpenWindowsAutomatically = !config.popupBlockEnabled
                     if (loadedRootUrl != config.websiteUrl && config.websiteUrl.isNotBlank()) {
+                        hasInitialLoadSettled = false
                         loadedRootUrl = config.websiteUrl
                         wv.loadUrl(config.websiteUrl)
                     }
@@ -745,7 +906,7 @@ fun BeyondWebsiteEngineHost(
             )
         }
 
-        if (controller.phase == WebsiteEnginePhase.LOADING && controller.loadProgress in 1..95) {
+        if (isPortalVisible && controller.phase == WebsiteEnginePhase.LOADING && controller.loadProgress in 1..95) {
             LinearProgressIndicator(
                 progress = { (controller.loadProgress / 100f).coerceIn(0.05f, 1f) },
                 color = Color.White,

@@ -131,17 +131,16 @@ object ReleaseReminderManager {
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            val existing = nm.getNotificationChannel(CHANNEL_ID)
-            if (existing == null) {
-                val channel = NotificationChannel(
-                    CHANNEL_ID,
-                    "Release & Episode Reminders",
-                    NotificationManager.IMPORTANCE_DEFAULT
-                ).apply {
-                    description = "Alerts for upcoming movies, next episodes, and returning seasons."
-                }
-                nm.createNotificationChannel(channel)
+            val lang = com.example.beyond.notifications.BeyondNotificationLocalizer.currentLanguage(context)
+            val spec = com.example.beyond.notifications.BeyondNotificationLocalizer.releaseRemindersChannel(lang)
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                spec.name,
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = spec.description
             }
+            nm.createNotificationChannel(channel)
         }
     }
 
@@ -150,7 +149,7 @@ object ReleaseReminderManager {
         mediaId: String,
         title: String,
         mediaType: String,
-        releaseMessage: String = defaultReleaseMessage(title, mediaType),
+        releaseMessage: String = defaultReleaseMessage(context, title, mediaType),
         delayMillis: Long = TimeUnit.HOURS.toMillis(12)
     ): ReleaseReminderItem {
         val appCtx = context.applicationContext
@@ -169,6 +168,7 @@ object ReleaseReminderManager {
                 .putString("mediaId", mediaId)
                 .putString("title", title)
                 .putString("message", releaseMessage)
+                .putString("mediaType", mediaType)
                 .build()
 
             val request = OneTimeWorkRequestBuilder<ReleaseReminderWorker>()
@@ -197,10 +197,29 @@ object ReleaseReminderManager {
         context: Context,
         mediaId: String,
         title: String,
-        message: String
+        message: String,
+        mediaType: String = ""
     ): Boolean {
         val appCtx = context.applicationContext
         ensureChannel(appCtx)
+        val lang = com.example.beyond.notifications.BeyondNotificationLocalizer.currentLanguage(appCtx)
+        val resolvedRawMessage = if (message.isBlank() && mediaType.isNotBlank()) {
+            defaultReleaseMessage(appCtx, title, mediaType)
+        } else if (mediaType.isNotBlank() && message == defaultReleaseMessage(title, mediaType)) {
+            defaultReleaseMessage(appCtx, title, mediaType)
+        } else {
+            message
+        }
+        val resolvedTitle = com.example.beyond.notifications.BeyondNotificationLocalizer.releaseReminderTitle(
+            title = title,
+            language = lang
+        )
+        val localized = com.example.beyond.notifications.BeyondNotificationLocalizer.localizeSync(
+            context = appCtx,
+            title = resolvedTitle,
+            body = resolvedRawMessage,
+            language = lang
+        )
 
         val canPost = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(appCtx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
@@ -219,9 +238,9 @@ object ReleaseReminderManager {
 
             val notification = NotificationCompat.Builder(appCtx, CHANNEL_ID)
                 .setSmallIcon(R.drawable.beyond_logo_icon)
-                .setContentTitle(title)
-                .setContentText(message)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                .setContentTitle(localized.title)
+                .setContentText(localized.body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(localized.body))
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
@@ -235,6 +254,15 @@ object ReleaseReminderManager {
         // Automatically remove/consume the reminder once sent so it disappears from active alerts
         ReleaseReminderStore.removeReminder(appCtx, mediaId)
         return canPost
+    }
+
+    fun defaultReleaseMessage(context: Context, title: String, mediaType: String): String {
+        val lang = com.example.beyond.notifications.BeyondNotificationLocalizer.currentLanguage(context)
+        return com.example.beyond.notifications.BeyondNotificationLocalizer.defaultReleaseMessage(
+            title = title,
+            mediaType = mediaType,
+            language = lang
+        )
     }
 
     fun defaultReleaseMessage(title: String, mediaType: String): String {
@@ -252,15 +280,19 @@ class ReleaseReminderWorker(
 
     override suspend fun doWork(): Result {
         val mediaId = inputData.getString("mediaId")?.takeIf { it.isNotBlank() } ?: return Result.success()
-        val title = inputData.getString("title")?.takeIf { it.isNotBlank() } ?: "Beyond Reminder"
+        val lang = com.example.beyond.notifications.BeyondNotificationLocalizer.currentLanguage(applicationContext)
+        val title = inputData.getString("title")?.takeIf { it.isNotBlank() }
+            ?: com.example.beyond.notifications.BeyondNotificationLocalizer.releaseReminderFallbackTitle(lang)
+        val mediaType = inputData.getString("mediaType").orEmpty()
         val message = inputData.getString("message")?.takeIf { it.isNotBlank() }
-            ?: "$title · New release update"
+            ?: ReleaseReminderManager.defaultReleaseMessage(applicationContext, title, mediaType.ifBlank { "TV_SHOW" })
 
         ReleaseReminderManager.dispatchNotificationAndConsume(
             context = applicationContext,
             mediaId = mediaId,
             title = title,
-            message = message
+            message = message,
+            mediaType = mediaType
         )
         return Result.success()
     }

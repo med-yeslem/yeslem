@@ -252,6 +252,7 @@ class BeyondBusinessRepository(
         val payload = JSONObject().apply {
             put("countryCode", detectedCountry)
             put("timezone", TimeZone.getDefault().id)
+            put("language", com.example.prefs.UserPreferencesStore.currentLanguage(context).code)
         }
         val action = if (isSignedIn) "get_bootstrap" else "get_public_bootstrap"
         val res = client.invokeClientApi(action, payload, requireUserToken = isSignedIn)
@@ -264,7 +265,7 @@ class BeyondBusinessRepository(
                         val minTs = com.example.beyond.notifications.BeyondRemoteNotificationDispatcher
                             .parseIsoMillis(next.accountCreatedAt)
                         com.example.beyond.notifications.BeyondRemoteNotificationDispatcher
-                            .dispatchUnseenRemoteNotifications(
+                            .dispatchUnseenRemoteNotificationsLocalized(
                                 context = context,
                                 entries = next.notificationHistory,
                                 minTimestampMs = minTs,
@@ -531,8 +532,18 @@ class BeyondBusinessRepository(
             put("fcmToken", fcmToken)
             put("appVersionCode", BuildConfig.VERSION_CODE)
             put("timezone", TimeZone.getDefault().id)
+            put("language", com.example.prefs.UserPreferencesStore.currentLanguage(context).code)
         }
         return client.invokeClientApi("register_device_token", payload).map { }
+    }
+
+    suspend fun syncLanguagePreference(language: com.example.prefs.AppLanguage): Result<Unit> {
+        if (!client.isConfigured()) return Result.success(Unit)
+        val payload = JSONObject().apply {
+            put("language", language.code)
+            put("timezone", TimeZone.getDefault().id)
+        }
+        return client.invokeClientApi("set_notification_language", payload, requireUserToken = true).map { }
     }
 
     suspend fun syncPendingRemoteNotifications(): Int = withContext(Dispatchers.IO) {
@@ -555,7 +566,7 @@ class BeyondBusinessRepository(
                     .parseIsoMillis(serverCreatedAt)
                 val history = parseNotifHistory(json.optJSONArray("notificationHistory"))
                 com.example.beyond.notifications.BeyondRemoteNotificationDispatcher
-                    .dispatchUnseenRemoteNotifications(
+                    .dispatchUnseenRemoteNotificationsLocalized(
                         context = context,
                         entries = history,
                         minTimestampMs = minTs,
@@ -753,6 +764,7 @@ class BeyondBusinessRepository(
             put("quiet_end_hour", prefsModel.quietEndHour)
             put("daily_cap", prefsModel.dailyCap)
             put("timezone", TimeZone.getDefault().id)
+            put("preferred_language", com.example.prefs.UserPreferencesStore.currentLanguage(context).code)
         }
         return client.invokeClientApi("update_notification_preferences", JSONObject().apply {
             put("preferences", pObj)

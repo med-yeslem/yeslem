@@ -522,12 +522,19 @@ class WebsiteIntegrationTest {
         assertEquals("https://web.dramalive.cc/images/bein1.png", catalog.channels.first().logoUrl)
         assertEquals("https://cdn.example.com/hls/bein1/index.m3u8", detectedStream)
 
+        val earlyBootstrap = WebsiteTransformationBridge.buildEarlyBootstrapScript(popupBlockEnabled = true)
+        assertTrue(earlyBootstrap.contains("arraybuffer"))
+        assertTrue(earlyBootstrap.contains("TextDecoder"))
+        assertTrue(earlyBootstrap.contains("onNetworkJsonCaptured"))
+
         val script = WebsiteTransformationBridge.buildExtractionAndSanitizationScript(
             fgCodeToApply = "2244",
             adBlockEnabled = true,
             popupBlockEnabled = true
         )
         assertTrue(script.contains("flt-semantics-placeholder"))
+        assertTrue(script.contains("placeholders.length > 0 && wakeCount < 12"))
+        assertTrue(script.contains("composed: true"))
         assertTrue(script.contains("collectDeepNodes"))
         assertTrue(script.contains("onNetworkJsonCaptured"))
         assertTrue(script.contains("flt-platform-view"))
@@ -538,6 +545,121 @@ class WebsiteIntegrationTest {
 
         val exitScript = WebsiteTransformationBridge.buildExitVideoStageScript()
         assertTrue(exitScript.contains("data-beyond-video-mode"))
+    }
+
+    @Test
+    fun websitePortalStage_dismissesLoadingBlanketWhenReadyAndFallbacksToPortal() {
+        val enabledCfg = WebsiteIntegrationConfig(
+            enabled = true,
+            nativeLiveTvEnabled = true,
+            websiteUrl = "https://web.dramalive.cc/",
+            displayName = "DramaLive"
+        )
+        val controller = com.example.beyond.website.BeyondWebsiteEngineController()
+        controller.injectCatalogForTesting(WebsiteExtractedCatalog())
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalAppStrings provides stringsFor(AppLanguage.EN)) {
+                BeyondSpoiledTheme {
+                    com.example.beyond.website.BeyondWebsitePortalStage(
+                        config = enabledCfg,
+                        effectiveFgCode = "",
+                        controller = controller,
+                        selectedCategory = "All",
+                        sidePadding = androidx.compose.ui.unit.Dp(16f),
+                        userFgCodeDraft = "",
+                        savedUserFgCode = "",
+                        showFgCodeEditor = false,
+                        injectedTestCatalog = WebsiteExtractedCatalog(),
+                        onUserFgCodeDraftChange = {},
+                        onToggleFgCodeEditor = {},
+                        onApplyUserFgCode = {},
+                        onClearUserFgCode = {},
+                        onSelectCategory = {},
+                        onWatchResolvedChannel = {},
+                        onToggleChannelFavorite = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // While ready & extraction has not timed out yet, user has a direct "Open Portal View" escape hatch
+        composeRule.onNodeWithTag("website_loading_blanket").assertIsDisplayed()
+        composeRule.onNodeWithTag("website_open_portal_fallback_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("website_view_mode_toggle").assertIsDisplayed()
+
+        // Clicking "Open Portal View" dismisses the blanket and reveals the portal WebView stage
+        composeRule.onNodeWithTag("website_open_portal_fallback_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, composeRule.onAllNodesWithTag("website_loading_blanket").fetchSemanticsNodes().size)
+        composeRule.onNodeWithTag("website_portal_webview_stage").assertIsDisplayed()
+    }
+
+    @Test
+    fun liveHubScreen_livePortalButtonOpensFullScreenWithSingleTopLeftExitArrow() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val liveVm = LiveViewModel(app)
+        liveVm.selectTab(LiveSectionTab.ALL_CHANNELS)
+
+        val enabledCfg = WebsiteIntegrationConfig(
+            enabled = true,
+            nativeLiveTvEnabled = true,
+            websiteUrl = "https://web.dramalive.cc/",
+            displayName = "Live Portal"
+        )
+
+        val lightScript = WebsiteTransformationBridge.buildLightweightPortalScript(
+            fgCodeToApply = "2244",
+            popupBlockEnabled = true
+        )
+        assertTrue(lightScript.contains("window.open = function()"))
+        assertTrue(lightScript.contains("playsinline"))
+        assertTrue(WebsiteTransformationBridge.buildPausePortalMediaScript().contains("video, audio"))
+
+        var isPortalOpenState = androidx.compose.runtime.mutableStateOf(false)
+        composeRule.setContent {
+            val portalVisible = isPortalOpenState.value
+            CompositionLocalProvider(LocalAppStrings provides stringsFor(AppLanguage.EN)) {
+                BeyondSpoiledTheme {
+                    androidx.compose.foundation.layout.Box {
+                        LiveHubScreen(
+                            viewModel = liveVm,
+                            websiteConfig = enabledCfg,
+                            onOpenWebsitePortal = { isPortalOpenState.value = true }
+                        )
+                        com.example.beyond.website.BeyondFullScreenWebsitePortal(
+                            config = enabledCfg,
+                            effectiveFgCode = "",
+                            isVisible = portalVisible,
+                            onExit = { isPortalOpenState.value = false }
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Initially Live Portal is preloaded behind the scenes while user sees Live Channels + "Live Portal" button
+        composeRule.onNodeWithTag("live_tab_website_live").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("website_portal_exit_arrow_button").fetchSemanticsNodes().size)
+
+        // Clicking "Live Portal" opens the full-screen website portal with the single top-left exit arrow
+        composeRule.onNodeWithTag("live_tab_website_live").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("website_fullscreen_portal_page").assertIsDisplayed()
+        composeRule.onNodeWithTag("website_portal_exit_arrow_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("website_portal_webview_stage").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("website_portal_header_card").fetchSemanticsNodes().size)
+
+        // Clicking the top-left exit arrow returns to Live Channels while keeping the portal stage preloaded
+        composeRule.onNodeWithTag("website_portal_exit_arrow_button").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(0, composeRule.onAllNodesWithTag("website_fullscreen_portal_page").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("website_portal_exit_arrow_button").fetchSemanticsNodes().size)
+        composeRule.onNodeWithTag("live_tab_website_live").assertIsDisplayed()
     }
 
     @Test

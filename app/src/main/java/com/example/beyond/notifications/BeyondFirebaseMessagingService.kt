@@ -50,24 +50,49 @@ class BeyondFirebaseMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         super.onMessageReceived(remoteMessage)
         val data = remoteMessage.data
-        val title = remoteMessage.notification?.title
+        val appCtx = applicationContext
+        val lang = BeyondNotificationLocalizer.currentLanguage(appCtx)
+        val rawTitle = remoteMessage.notification?.title
             ?: data["title"]
-            ?: "Beyond"
-        val body = remoteMessage.notification?.body
+            ?: BeyondNotificationLocalizer.fallbackTitle(lang)
+        val rawBody = remoteMessage.notification?.body
             ?: data["body"]
-            ?: "New update available"
+            ?: BeyondNotificationLocalizer.fallbackBody(lang)
         val type = data[EXTRA_NOTIF_TYPE] ?: "HOME"
         val targetId = data[EXTRA_NOTIF_TARGET_ID] ?: ""
         val category = data[EXTRA_NOTIF_CATEGORY] ?: "general"
 
-        showNotification(
-            context = applicationContext,
-            title = title,
-            body = body,
-            deepLinkType = type,
-            deepLinkTargetId = targetId,
-            category = category
-        )
+        val needsAsync = lang != com.example.prefs.AppLanguage.EN &&
+            (BeyondNotificationLocalizer.needsAsyncTranslation(rawTitle, lang) ||
+                BeyondNotificationLocalizer.needsAsyncTranslation(rawBody, lang))
+
+        if (needsAsync) {
+            serviceScope.launch {
+                val localized = BeyondNotificationLocalizer.localizeAsync(
+                    context = appCtx,
+                    title = rawTitle,
+                    body = rawBody,
+                    language = lang
+                )
+                showNotification(
+                    context = appCtx,
+                    title = localized.title,
+                    body = localized.body,
+                    deepLinkType = type,
+                    deepLinkTargetId = targetId,
+                    category = category
+                )
+            }
+        } else {
+            showNotification(
+                context = appCtx,
+                title = rawTitle,
+                body = rawBody,
+                deepLinkType = type,
+                deepLinkTargetId = targetId,
+                category = category
+            )
+        }
     }
 
     companion object {
@@ -83,24 +108,35 @@ class BeyondFirebaseMessagingService : FirebaseMessagingService() {
         fun ensureNotificationChannels(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
             val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val lang = BeyondNotificationLocalizer.currentLanguage(context)
+            val generalSpec = BeyondNotificationLocalizer.generalChannel(lang)
+            val footballSpec = BeyondNotificationLocalizer.footballChannel(lang)
+            val mediaSpec = BeyondNotificationLocalizer.mediaChannel(lang)
             val channels = listOf(
                 NotificationChannel(
                     CHANNEL_ID_GENERAL,
-                    "Beyond Account & Announcements",
+                    generalSpec.name,
                     NotificationManager.IMPORTANCE_HIGH
-                ).apply { description = "Subscriptions, Bankily approvals, and announcements" },
+                ).apply { description = generalSpec.description },
                 NotificationChannel(
                     CHANNEL_ID_FOOTBALL,
-                    "Live Matches, Lineups & Highlights",
+                    footballSpec.name,
                     NotificationManager.IMPORTANCE_HIGH
-                ).apply { description = "Match kickoff reminders, morning schedule, lineups, live alerts, and highlights" },
+                ).apply { description = footballSpec.description },
                 NotificationChannel(
                     CHANNEL_ID_MEDIA,
-                    "Movies & TV Shows",
+                    mediaSpec.name,
                     NotificationManager.IMPORTANCE_DEFAULT
-                ).apply { description = "New movie releases, new episodes, and tailored picks" }
+                ).apply { description = mediaSpec.description }
             )
             mgr.createNotificationChannels(channels)
+        }
+
+        fun refreshAllLocalizedChannels(context: Context) {
+            ensureNotificationChannels(context)
+            com.example.reminders.ReleaseReminderManager.ensureChannel(context)
+            com.example.data.download.DownloadForegroundService.ensureChannel(context)
+            com.example.player.BeyondMediaPlaybackService.ensureChannel(context)
         }
 
         suspend fun syncCurrentFcmToken(context: Context) {
@@ -141,6 +177,12 @@ class BeyondFirebaseMessagingService : FirebaseMessagingService() {
                 return
             }
 
+            val localized = BeyondNotificationLocalizer.localizeSync(
+                context = context,
+                title = title,
+                body = body
+            )
+
             val channelId = when {
                 category in setOf("match_reminders", "morning_schedule", "lineups", "highlights", "live_events") ||
                     deepLinkType.startsWith("MATCH") || deepLinkType == "LIVE_MATCHES" -> CHANNEL_ID_FOOTBALL
@@ -156,7 +198,7 @@ class BeyondFirebaseMessagingService : FirebaseMessagingService() {
                 putExtra(EXTRA_NOTIF_CATEGORY, category)
             }
 
-            val reqCode = (notificationKey ?: "$deepLinkType:$deepLinkTargetId:$title").hashCode()
+            val reqCode = (notificationKey ?: "$deepLinkType:$deepLinkTargetId:${localized.title}").hashCode()
             val pendingIntent = PendingIntent.getActivity(
                 context,
                 reqCode,
@@ -166,9 +208,9 @@ class BeyondFirebaseMessagingService : FirebaseMessagingService() {
 
             val notification = NotificationCompat.Builder(context, channelId)
                 .setSmallIcon(R.mipmap.ic_launcher)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setContentTitle(localized.title)
+                .setContentText(localized.body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(localized.body))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)

@@ -48,14 +48,19 @@ class DownloadForegroundService : Service() {
         ensureChannel(this)
 
         val isCancelAction = intent?.action == ACTION_CANCEL_ALL
+        val lang = com.example.beyond.notifications.BeyondNotificationLocalizer.currentLanguage(this)
         val initialTitle = when {
-            isCancelAction -> "Canceling downloads..."
-            else -> intent?.getStringExtra(EXTRA_TITLE) ?: "Preparing download..."
+            isCancelAction -> com.example.beyond.notifications.BeyondNotificationLocalizer.downloadInitialTitle(true, lang)
+            else -> intent?.getStringExtra(EXTRA_TITLE)
+                ?: com.example.beyond.notifications.BeyondNotificationLocalizer.downloadInitialTitle(false, lang)
         }
         val initialPercent = if (isCancelAction) 0 else (intent?.getIntExtra(EXTRA_PERCENT, 0) ?: 0)
         val initialSubtitle = when {
-            isCancelAction -> "Stopping active transfers..."
-            else -> intent?.getStringExtra(EXTRA_SUBTITLE) ?: "Downloading in background..."
+            isCancelAction -> com.example.beyond.notifications.BeyondNotificationLocalizer.downloadInitialSubtitle(true, lang)
+            else -> com.example.beyond.notifications.BeyondNotificationLocalizer.downloadStatusText(
+                intent?.getStringExtra(EXTRA_SUBTITLE) ?: "Downloading in background...",
+                lang
+            )
         }
 
         val initialNotification = buildProgressNotification(
@@ -171,14 +176,18 @@ class DownloadForegroundService : Service() {
                     }
                     stopForegroundCleanly()
                 } else {
+                    val curLang = com.example.beyond.notifications.BeyondNotificationLocalizer.currentLanguage(applicationContext)
                     val notif = buildProgressNotification(
                         context = applicationContext,
-                        title = if (state.activeCount == 1) {
-                            "Downloading ${state.primaryTitle}"
-                        } else {
-                            "Downloading ${state.activeCount} items · ${state.primaryTitle}"
-                        },
-                        subtitle = state.subtitle,
+                        title = com.example.beyond.notifications.BeyondNotificationLocalizer.downloadProgressTitle(
+                            activeCount = state.activeCount,
+                            primaryTitle = state.primaryTitle,
+                            language = curLang
+                        ),
+                        subtitle = com.example.beyond.notifications.BeyondNotificationLocalizer.downloadStatusText(
+                            state.subtitle,
+                            curLang
+                        ),
                         percent = state.overallPercent,
                         indeterminate = state.overallPercent <= 0
                     )
@@ -240,17 +249,17 @@ class DownloadForegroundService : Service() {
         fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-                if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-                    val channel = NotificationChannel(
-                        CHANNEL_ID,
-                        "Beyond Downloads",
-                        NotificationManager.IMPORTANCE_LOW
-                    ).apply {
-                        description = "Shows background movie & episode download progress"
-                        setShowBadge(false)
-                    }
-                    nm.createNotificationChannel(channel)
+                val lang = com.example.beyond.notifications.BeyondNotificationLocalizer.currentLanguage(context)
+                val spec = com.example.beyond.notifications.BeyondNotificationLocalizer.downloadsChannel(lang)
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    spec.name,
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = spec.description
+                    setShowBadge(false)
                 }
+                nm.createNotificationChannel(channel)
             }
         }
 
@@ -261,6 +270,7 @@ class DownloadForegroundService : Service() {
             percent: Int,
             indeterminate: Boolean
         ): Notification {
+            val lang = com.example.beyond.notifications.BeyondNotificationLocalizer.currentLanguage(context)
             val openDownloadsIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(EXTRA_START_ROUTE, "downloads")
@@ -282,10 +292,15 @@ class DownloadForegroundService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
+            val localizedSubtitle = com.example.beyond.notifications.BeyondNotificationLocalizer.downloadStatusText(
+                subtitle,
+                lang
+            )
+
             return NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_nav_downloads)
                 .setContentTitle(title)
-                .setContentText(subtitle)
+                .setContentText(localizedSubtitle)
                 .setSubText(if (percent > 0) "$percent%" else null)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
@@ -293,12 +308,18 @@ class DownloadForegroundService : Service() {
                 .setCategory(NotificationCompat.CATEGORY_PROGRESS)
                 .setProgress(100, percent.coerceIn(0, 100), indeterminate)
                 .setContentIntent(openPendingIntent)
-                .addAction(0, "Cancel", cancelPendingIntent)
+                .addAction(
+                    0,
+                    com.example.beyond.notifications.BeyondNotificationLocalizer.downloadCancelAction(lang),
+                    cancelPendingIntent
+                )
                 .build()
         }
 
         fun postCompletedNotification(context: Context, title: String) {
             ensureChannel(context)
+            val lang = com.example.beyond.notifications.BeyondNotificationLocalizer.currentLanguage(context)
+            val copy = com.example.beyond.notifications.BeyondNotificationLocalizer.downloadCompleteCopy(title, lang)
             val openDownloadsIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(EXTRA_START_ROUTE, "downloads")
@@ -311,8 +332,8 @@ class DownloadForegroundService : Service() {
             )
             val notif = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_nav_downloads)
-                .setContentTitle("Download complete")
-                .setContentText("$title is cached & ready offline")
+                .setContentTitle(copy.title)
+                .setContentText(copy.body)
                 .setAutoCancel(true)
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .setContentIntent(openPendingIntent)

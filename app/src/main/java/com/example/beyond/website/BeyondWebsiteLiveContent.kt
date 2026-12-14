@@ -1,5 +1,6 @@
 package com.example.beyond.website
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -9,15 +10,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -46,6 +51,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -53,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import com.example.beyond.business.WebsiteIntegrationConfig
 import com.example.live.data.models.LiveChannel
@@ -65,6 +73,110 @@ private val BeyondCardSurface = Color(0xFF15171C)
 private val BeyondElevatedSurface = Color(0xFF1E2128)
 private val BeyondBorderGray = Color(0xFF2A2E37)
 private val BeyondMutedGray = Color(0xFF9CA3AF)
+
+/**
+ * Full-screen website portal host that stays pre-loaded & cached in memory behind the app when closed,
+ * and opens instantaneously full-page when clicked, with a single top-left exit arrow button.
+ */
+@Composable
+fun BeyondFullScreenWebsitePortal(
+    config: WebsiteIntegrationConfig,
+    effectiveFgCode: String,
+    isVisible: Boolean,
+    isActiveLifecycleHost: Boolean = true,
+    controller: BeyondWebsiteEngineController = rememberWebsiteEngineController(),
+    onExit: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    BackHandler(enabled = isVisible) {
+        when {
+            controller.hasCustomFullscreen -> controller.dismissCustomFullscreen()
+            controller.canGoBack -> controller.goBack()
+            else -> onExit()
+        }
+    }
+
+    val stageModifier = if (isVisible) {
+        modifier
+            .fillMaxSize()
+            .zIndex(25f)
+            .background(BeyondObsidianBg)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Final)
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            }
+            .testTag("website_fullscreen_portal_page")
+    } else {
+        modifier
+            .fillMaxSize()
+            .zIndex(-10f)
+    }
+
+    Box(modifier = stageModifier) {
+        BeyondWebsiteEngineHost(
+            config = config,
+            effectiveFgCode = effectiveFgCode,
+            controller = controller,
+            directPortalMode = true,
+            isPortalVisible = isVisible,
+            isActiveLifecycleHost = isActiveLifecycleHost,
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        )
+
+        if (isVisible) {
+            if (controller.phase == WebsiteEnginePhase.ERROR) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(BeyondObsidianBg)
+                        .padding(24.dp)
+                        .testTag("website_fullscreen_error_card"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    LiveEmptySetupCard(
+                        title = "${config.effectiveDisplayName()} Unavailable",
+                        message = controller.errorMessage ?: "Unable to connect right now.",
+                        actionLabel = "Reconnect",
+                        onActionClick = { controller.refresh() }
+                    )
+                }
+            }
+
+            // Single top-left arrow button to leave the full-screen portal
+            Surface(
+                shape = CircleShape,
+                color = Color(0xD90D0F14),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f)),
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(start = 12.dp, top = 12.dp)
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onExit)
+                    .testTag("website_portal_exit_arrow_button")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Exit Live Portal",
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun BeyondWebsitePortalStage(
@@ -99,17 +211,20 @@ fun BeyondWebsitePortalStage(
         WebsitePortalHeaderCard(
             config = config,
             channelCount = catalog.channels.size,
+            isReady = controller.phase == WebsiteEnginePhase.READY,
             canGoBack = controller.canGoBack,
             viewMode = controller.viewMode,
             hasUserFgOption = config.allowUserFgCode,
             hasActiveFgCode = savedUserFgCode.isNotBlank() || (config.shareFgCodeWithUsers && config.fgCode.isNotBlank()),
             onBackInPortal = { controller.goBack() },
             onToggleViewMode = {
-                controller.viewMode = if (controller.viewMode == WebsitePortalViewMode.PORTAL) {
+                val nextMode = if (controller.viewMode == WebsitePortalViewMode.PORTAL) {
                     WebsitePortalViewMode.BEYOND_CARDS
                 } else {
                     WebsitePortalViewMode.PORTAL
                 }
+                controller.userPinnedPortalMode = nextMode == WebsitePortalViewMode.PORTAL
+                controller.viewMode = nextMode
             },
             onToggleFgCode = { onToggleFgCodeEditor(!showFgCodeEditor) },
             modifier = Modifier.padding(horizontal = sidePadding)
@@ -183,7 +298,8 @@ fun BeyondWebsitePortalStage(
                 catalog.channels.isEmpty() &&
                 !catalog.isVideoStageActive &&
                 !showFgBlanket &&
-                controller.phase != WebsiteEnginePhase.ERROR
+                controller.phase != WebsiteEnginePhase.ERROR &&
+                !controller.extractionSettledEmpty
 
             when {
                 controller.phase == WebsiteEnginePhase.ERROR -> {
@@ -262,7 +378,38 @@ fun BeyondWebsitePortalStage(
                             .testTag("website_loading_blanket"),
                         contentAlignment = Alignment.Center
                     ) {
-                        BeyondInfinityLoader(subtitle = "Loading ${config.effectiveDisplayName()}...")
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            BeyondInfinityLoader(subtitle = "Loading ${config.effectiveDisplayName()}...")
+                            if (controller.phase == WebsiteEnginePhase.READY) {
+                                OutlinedButton(
+                                    onClick = {
+                                        controller.userPinnedPortalMode = true
+                                        controller.viewMode = WebsitePortalViewMode.PORTAL
+                                    },
+                                    border = BorderStroke(1.dp, BeyondBorderGray),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = BeyondCardSurface,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier.testTag("website_open_portal_fallback_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Public,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Open Portal View",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -483,6 +630,7 @@ private fun WebsiteVerticalChannelRow(
 private fun WebsitePortalHeaderCard(
     config: WebsiteIntegrationConfig,
     channelCount: Int,
+    isReady: Boolean,
     canGoBack: Boolean,
     viewMode: WebsitePortalViewMode,
     hasUserFgOption: Boolean,
@@ -569,7 +717,7 @@ private fun WebsitePortalHeaderCard(
                 )
             }
 
-            if (channelCount > 0 || viewMode == WebsitePortalViewMode.PORTAL) {
+            if (channelCount > 0 || viewMode == WebsitePortalViewMode.PORTAL || isReady) {
                 OutlinedButton(
                     onClick = onToggleViewMode,
                     border = BorderStroke(1.dp, BeyondBorderGray),

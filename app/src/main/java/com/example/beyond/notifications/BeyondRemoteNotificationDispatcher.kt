@@ -76,6 +76,83 @@ object BeyondRemoteNotificationDispatcher {
         return dispatched
     }
 
+    suspend fun dispatchUnseenRemoteNotificationsLocalized(
+        context: Context,
+        entries: List<NotificationHistoryEntry>,
+        nowMs: Long = System.currentTimeMillis(),
+        minTimestampMs: Long? = null,
+        userId: String? = null
+    ): Int {
+        if (entries.isEmpty()) return 0
+        val appCtx = context.applicationContext
+        val lang = BeyondNotificationLocalizer.currentLanguage(appCtx)
+        if (lang == com.example.prefs.AppLanguage.EN) {
+            return dispatchUnseenRemoteNotifications(
+                context = appCtx,
+                entries = entries,
+                nowMs = nowMs,
+                minTimestampMs = minTimestampMs,
+                userId = userId
+            )
+        }
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val seenKey = seenKeyForUser(userId)
+        val seenIds = (prefs.getStringSet(seenKey, emptySet()) ?: emptySet()).toMutableSet()
+        val recentFingerprints = parseRecentFingerprints(
+            prefs.getStringSet(KEY_RECENT_FINGERPRINTS, emptySet()) ?: emptySet(),
+            nowMs
+        )
+
+        var dispatched = 0
+        for (entry in entries.reversed()) {
+            val id = entry.id.trim()
+            if (id.isBlank() || seenIds.contains(id)) continue
+
+            val sentAtMs = parseIsoMillis(entry.sentAt)
+            if (minTimestampMs != null && minTimestampMs > 0L && (sentAtMs == null || sentAtMs < minTimestampMs)) {
+                seenIds.add(id)
+                continue
+            }
+            if (sentAtMs != null && (nowMs - sentAtMs) > MAX_AGE_MS) {
+                seenIds.add(id)
+                continue
+            }
+
+            val dlType = entry.deepLinkType?.takeIf { it.isNotBlank() } ?: "HOME"
+            val dlId = entry.deepLinkId.orEmpty()
+            val fingerprint = buildFingerprint(entry.title, entry.body, dlType)
+            val recentAt = recentFingerprints[fingerprint]
+            if (recentAt != null && (nowMs - recentAt) <= SELF_DEDUPE_WINDOW_MS) {
+                seenIds.add(id)
+                continue
+            }
+
+            if (entry.title.isNotBlank() && entry.body.isNotBlank()) {
+                val localized = BeyondNotificationLocalizer.localizeAsync(
+                    context = appCtx,
+                    title = entry.title,
+                    body = entry.body,
+                    language = lang
+                )
+                BeyondFirebaseMessagingService.showNotification(
+                    context = appCtx,
+                    title = localized.title,
+                    body = localized.body,
+                    deepLinkType = dlType,
+                    deepLinkTargetId = dlId,
+                    category = entry.categoryKey.ifBlank { "admin_campaign" },
+                    notificationKey = "remote_$id"
+                )
+                dispatched++
+                recentFingerprints[fingerprint] = nowMs
+            }
+            seenIds.add(id)
+        }
+
+        persistState(prefs, seenKey, seenIds, recentFingerprints)
+        return dispatched
+    }
+
     fun dispatchAdminSelfBroadcast(
         context: Context,
         title: String,

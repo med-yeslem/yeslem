@@ -59,9 +59,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.compose.runtime.LaunchedEffect
 import com.example.beyond.business.BeyondBootstrapState
+import com.example.beyond.business.NotificationHistoryEntry
 import com.example.beyond.business.NotificationPreferences
 import com.example.beyond.business.UserFollowEntry
+import com.example.beyond.notifications.BeyondNotificationLocalizer
+import com.example.prefs.AppLanguage
 import com.example.prefs.LocalAppStrings
 import kotlin.math.roundToInt
 
@@ -460,6 +464,9 @@ fun NotificationPreferencesScreen(
                 }
             } else {
                 items(state.follows, key = { "${it.followType}:${it.entityId}" }) { follow ->
+                    val followLabel = remember(follow.followType, strings.language) {
+                        localizeFollowType(follow.followType, strings.language)
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -470,7 +477,7 @@ fun NotificationPreferencesScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(follow.entityName, color = cs.onSurface, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                            Text(follow.followType, color = cs.onSurfaceVariant, fontSize = 11.sp)
+                            Text(followLabel, color = cs.onSurfaceVariant, fontSize = 11.sp)
                         }
                         IconButton(onClick = { onToggleFollow(follow) }) {
                             Icon(Icons.Rounded.DeleteOutline, contentDescription = strings.unfollowAction, tint = cs.onSurfaceVariant)
@@ -490,35 +497,87 @@ fun NotificationPreferencesScreen(
                     )
                 }
                 items(state.notificationHistory.take(15), key = { it.id }) { h ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(cs.surfaceVariant)
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = h.title,
-                                color = cs.onSurface,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            StatusPill(h.status)
-                        }
-                        Text(h.body, color = cs.onSurfaceVariant, fontSize = 12.sp)
-                    }
+                    LocalizedNotificationHistoryCard(
+                        entry = h,
+                        language = strings.language
+                    )
                 }
             }
         }
+    }
+}
+
+private fun localizeFollowType(followType: String, language: AppLanguage): String = when (language) {
+    AppLanguage.AR -> when (followType.uppercase()) {
+        "TEAM" -> "فريق"
+        "COMPETITION" -> "بطولة"
+        "MATCH" -> "مباراة"
+        "MEDIA" -> "عمل فني"
+        else -> followType
+    }
+    AppLanguage.FR -> when (followType.uppercase()) {
+        "TEAM" -> "Équipe"
+        "COMPETITION" -> "Compétition"
+        "MATCH" -> "Match"
+        "MEDIA" -> "Média"
+        else -> followType
+    }
+    AppLanguage.EN -> followType
+}
+
+@Composable
+private fun LocalizedNotificationHistoryCard(
+    entry: NotificationHistoryEntry,
+    language: AppLanguage
+) {
+    val context = LocalContext.current
+    val cs = MaterialTheme.colorScheme
+    var localized by remember(entry.id, entry.title, entry.body, language) {
+        mutableStateOf(
+            BeyondNotificationLocalizer.localizeSync(
+                context = context,
+                title = entry.title,
+                body = entry.body,
+                language = language
+            )
+        )
+    }
+    LaunchedEffect(entry.id, entry.title, entry.body, language) {
+        if (language != AppLanguage.EN) {
+            localized = BeyondNotificationLocalizer.localizeAsync(
+                context = context,
+                title = entry.title,
+                body = entry.body,
+                language = language
+            )
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(cs.surfaceVariant)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = localized.title,
+                color = cs.onSurface,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            StatusPill(entry.status)
+        }
+        Text(localized.body, color = cs.onSurfaceVariant, fontSize = 12.sp)
     }
 }
 

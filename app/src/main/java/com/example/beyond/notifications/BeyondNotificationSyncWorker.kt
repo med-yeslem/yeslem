@@ -14,15 +14,20 @@ import androidx.work.WorkerParameters
 import com.example.beyond.business.BeyondBusinessRepository
 import com.example.beyond.business.NotificationPreferences
 import com.example.beyond.business.UserFollowEntry
+import com.example.live.data.api.LivescoreFootballProvider
+import com.example.live.data.api.SupabaseRestClient
 import com.example.live.data.database.CachedFixtureEntity
 import com.example.live.data.database.LiveCredentialVault
 import com.example.live.data.database.LiveDatabase
 import com.example.live.data.models.CompetitionCategory
+import com.example.live.data.models.MatchDateFilter
 import com.example.live.data.models.MatchStatus
 import com.example.live.data.repositories.FootballRepository
+import com.example.prefs.AppLanguage
 import com.example.reminders.ReleaseReminderManager
 import com.example.reminders.ReleaseReminderStore
 import kotlinx.coroutines.flow.first
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -51,6 +56,7 @@ class BeyondNotificationSyncWorker(
         private const val KEY_DAY_DATE = "dispatch_day_key"
         private const val KEY_DAY_COUNT = "dispatch_day_count"
         private const val KEY_SENT_KEYS = "sent_notification_keys"
+        private const val KEY_LAST_SCORE_PREFIX = "last_score_"
 
         fun schedulePeriodic(context: Context) {
             if (Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) return
@@ -103,9 +109,12 @@ class BeyondNotificationSyncWorker(
 
         suspend fun evaluateAndDispatch(
             context: Context,
-            nowMs: Long = System.currentTimeMillis()
+            nowMs: Long = System.currentTimeMillis(),
+            database: LiveDatabase? = null,
+            refreshFromNetwork: Boolean = !Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
         ): Int {
             val appCtx = context.applicationContext
+            val language = BeyondNotificationLocalizer.currentLanguage(appCtx)
             BeyondFirebaseMessagingService.ensureNotificationChannels(appCtx)
 
             val remoteDispatched = runCatching {
@@ -116,11 +125,30 @@ class BeyondNotificationSyncWorker(
             if (!prefs.pushEnabled) return remoteDispatched
             if (isInQuietHours(prefs, nowMs)) return remoteDispatched
 
+            val db = database ?: LiveDatabase.getInstance(appCtx)
+            val vault = LiveCredentialVault(appCtx)
+
+            if (refreshFromNetwork) {
+                runCatching {
+                    val supabaseClient = SupabaseRestClient(vault)
+                    val footballRepo = FootballRepository(
+                        fixtureDao = db.fixtureDao(),
+                        footballCacheDao = db.footballCacheDao(),
+                        credentialVault = vault,
+                        provider = LivescoreFootballProvider(),
+                        supabaseClient = supabaseClient
+                    )
+                    footballRepo.refreshFixturesForDate(MatchDateFilter.TODAY, forceRefresh = false)
+                    footballRepo.refreshLiveFixtures(forceRefresh = false)
+                }
+            }
+
             val dispatchPrefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val todayKey = formatDayKey(nowMs)
             val storedDay = dispatchPrefs.getString(KEY_DAY_DATE, null)
             var sentToday = if (storedDay == todayKey) dispatchPrefs.getInt(KEY_DAY_COUNT, 0) else 0
             val sentKeys = (dispatchPrefs.getStringSet(KEY_SENT_KEYS, emptySet()) ?: emptySet()).toMutableSet()
+            val prefEditor = dispatchPrefs.edit()
             var dispatched = remoteDispatched
             val dailyCap = prefs.dailyCap.coerceAtLeast(1)
 
@@ -147,19 +175,18 @@ class BeyondNotificationSyncWorker(
                         context = appCtx,
                         mediaId = reminder.mediaId,
                         title = reminder.title,
-                        message = reminder.message
+                        message = reminder.message,
+                        mediaType = reminder.mediaType
                     )
                     recordSent(key)
                 }
             }
 
             // 2. Starred & Followed Football Alerts
-            val vault = LiveCredentialVault(appCtx)
             val starredComps = runCatching { vault.favoriteCompetitionsFlow.first() }.getOrDefault(emptySet())
             val starredTeams = runCatching { vault.favoriteTeamsFlow.first() }.getOrDefault(emptySet())
             val follows = BeyondBusinessRepository.cachedFollows(appCtx)
 
-            val db = LiveDatabase.getInstance(appCtx)
             val yesterdayKey = formatDayKey(nowMs - TimeUnit.DAYS.toMillis(1))
             val tomorrowKey = formatDayKey(nowMs + TimeUnit.DAYS.toMillis(1))
             val fixtures = runCatching {
@@ -173,7 +200,7 @@ class BeyondNotificationSyncWorker(
             val nowSec = nowMs / 1000L
             val leadWindowSec = prefs.reminderMinutesBefore.coerceIn(10, 180) * 60L
 
-            // Morning schedule briefing for today's relevant matches
+            // 2a. Morning schedule briefing for today's relevant matches
             if (prefs.morningSchedule) {
                 val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
                 val curHour = cal.get(Calendar.HOUR_OF_DAY)
@@ -185,23 +212,25 @@ class BeyondNotificationSyncWorker(
                     curHour in prefs.morningHourLocal..(prefs.morningHourLocal + 2).coerceAtMost(23) &&
                     canSend(morningKey)
                 ) {
-                    val preview = todayFixtures.take(2).joinToString(" · ") {
-                        "${it.homeTeamName} vs ${it.awayTeamName}"
-                    }
-                    val extra = if (todayFixtures.size > 2) " (+${todayFixtures.size - 2})" else ""
+                    val copy = BeyondNotificationLocalizer.morningScheduleCopy(
+                        matches = todayFixtures.map { it.homeTeamName to it.awayTeamName },
+                        totalCount = todayFixtures.size,
+                        language = language
+                    )
                     BeyondFirebaseMessagingService.showNotification(
                         context = appCtx,
-                        title = "Today's Matchday Schedule (${todayFixtures.size})",
-                        body = "$preview$extra",
+                        title = copy.title,
+                        body = copy.body,
                         deepLinkType = "LIVE_MATCHES",
                         deepLinkTargetId = todayKey,
-                        category = "morning_schedule"
+                        category = "morning_schedule",
+                        notificationKey = morningKey
                     )
                     recordSent(morningKey)
                 }
             }
 
-            // Per-match kickoff, live status & full-time alerts
+            // 2b. Per-match kickoff, lineups, live start, goals/score updates, half-time, full-time & postponed alerts
             for (fixture in relevantFixtures) {
                 if (sentToday >= dailyCap) break
                 val kickoffSec = fixture.kickoffEpochSeconds
@@ -213,69 +242,178 @@ class BeyondNotificationSyncWorker(
                             val key = "kickoff:${fixture.id}"
                             if (canSend(key)) {
                                 val mins = ((diffSec + 59L) / 60L).coerceAtLeast(1L)
+                                val copy = BeyondNotificationLocalizer.kickoffReminderCopy(
+                                    homeTeam = fixture.homeTeamName,
+                                    awayTeam = fixture.awayTeamName,
+                                    competitionName = fixture.competitionName,
+                                    minutesToKickoff = mins,
+                                    language = language
+                                )
                                 BeyondFirebaseMessagingService.showNotification(
                                     context = appCtx,
-                                    title = "${fixture.homeTeamName} vs ${fixture.awayTeamName}",
-                                    body = "${fixture.competitionName} kicks off in $mins min.",
+                                    title = copy.title,
+                                    body = copy.body,
                                     deepLinkType = "MATCH",
                                     deepLinkTargetId = fixture.id,
-                                    category = "match_reminders"
+                                    category = "match_reminders",
+                                    notificationKey = key
                                 )
                                 recordSent(key)
                             }
                         }
+
+                        if (prefs.lineupAlerts && kickoffSec > 0L && diffSec in -900L..TimeUnit.MINUTES.toSeconds(90)) {
+                            val lineupKey = "lineups:${fixture.id}"
+                            if (canSend(lineupKey) && hasCachedConfirmedLineups(db, fixture)) {
+                                val copy = BeyondNotificationLocalizer.lineupsConfirmedCopy(
+                                    homeTeam = fixture.homeTeamName,
+                                    awayTeam = fixture.awayTeamName,
+                                    competitionName = fixture.competitionName,
+                                    language = language
+                                )
+                                BeyondFirebaseMessagingService.showNotification(
+                                    context = appCtx,
+                                    title = copy.title,
+                                    body = copy.body,
+                                    deepLinkType = "MATCH_LINEUPS",
+                                    deepLinkTargetId = fixture.id,
+                                    category = "lineups",
+                                    notificationKey = lineupKey
+                                )
+                                recordSent(lineupKey)
+                            }
+                        }
                     }
+
                     MatchStatus.LIVE.name -> {
                         if (prefs.liveHalftimeFulltime || prefs.matchReminders) {
                             val liveKey = "live_start:${fixture.id}"
                             if (canSend(liveKey)) {
-                                val minLabel = fixture.elapsedMinutes?.let { " ($it')" }.orEmpty()
+                                val copy = BeyondNotificationLocalizer.liveStartedCopy(
+                                    homeTeam = fixture.homeTeamName,
+                                    awayTeam = fixture.awayTeamName,
+                                    competitionName = fixture.competitionName,
+                                    elapsedMinutes = fixture.elapsedMinutes,
+                                    language = language
+                                )
                                 BeyondFirebaseMessagingService.showNotification(
                                     context = appCtx,
-                                    title = "LIVE$minLabel: ${fixture.homeTeamName} vs ${fixture.awayTeamName}",
-                                    body = "${fixture.competitionName} is underway now.",
+                                    title = copy.title,
+                                    body = copy.body,
                                     deepLinkType = "MATCH",
                                     deepLinkTargetId = fixture.id,
-                                    category = "live_events"
+                                    category = "live_events",
+                                    notificationKey = liveKey
                                 )
                                 recordSent(liveKey)
                             }
                         }
-                        if (prefs.liveGoalsCards && fixture.homeScore != null && fixture.awayScore != null) {
-                            val scoreKey = "live_score:${fixture.id}:${fixture.homeScore}-${fixture.awayScore}"
-                            if (canSend(scoreKey)) {
-                                val minLabel = fixture.elapsedMinutes?.let { "$it' · " }.orEmpty()
+
+                        if (prefs.liveHalftimeFulltime && fixture.statusShort.equals("HT", ignoreCase = true)) {
+                            val htKey = "ht:${fixture.id}"
+                            if (canSend(htKey)) {
+                                val copy = BeyondNotificationLocalizer.halftimeCopy(
+                                    homeTeam = fixture.homeTeamName,
+                                    awayTeam = fixture.awayTeamName,
+                                    homeScore = fixture.homeScore,
+                                    awayScore = fixture.awayScore,
+                                    competitionName = fixture.competitionName,
+                                    language = language
+                                )
                                 BeyondFirebaseMessagingService.showNotification(
                                     context = appCtx,
-                                    title = "${fixture.homeTeamName} ${fixture.homeScore} - ${fixture.awayScore} ${fixture.awayTeamName}",
-                                    body = "$minLabel${fixture.competitionName}",
+                                    title = copy.title,
+                                    body = copy.body,
                                     deepLinkType = "MATCH",
                                     deepLinkTargetId = fixture.id,
-                                    category = "live_events"
+                                    category = "live_events",
+                                    notificationKey = htKey
+                                )
+                                recordSent(htKey)
+                            }
+                        }
+
+                        if (prefs.liveGoalsCards && fixture.homeScore != null && fixture.awayScore != null) {
+                            val scoreStr = "${fixture.homeScore}-${fixture.awayScore}"
+                            val scorePrefKey = "$KEY_LAST_SCORE_PREFIX${fixture.id}"
+                            val prevScore = dispatchPrefs.getString(scorePrefKey, null)
+                            val scoreKey = "live_score:${fixture.id}:$scoreStr"
+                            val scoreChanged = prevScore != null && prevScore != scoreStr
+                            val nonZeroFirstObservation = prevScore == null && (fixture.homeScore + fixture.awayScore) > 0
+                            if ((scoreChanged || nonZeroFirstObservation) && canSend(scoreKey)) {
+                                val copy = BeyondNotificationLocalizer.liveScoreUpdateCopy(
+                                    homeTeam = fixture.homeTeamName,
+                                    awayTeam = fixture.awayTeamName,
+                                    homeScore = fixture.homeScore,
+                                    awayScore = fixture.awayScore,
+                                    competitionName = fixture.competitionName,
+                                    elapsedMinutes = fixture.elapsedMinutes,
+                                    isGoalLikely = true,
+                                    language = language
+                                )
+                                BeyondFirebaseMessagingService.showNotification(
+                                    context = appCtx,
+                                    title = copy.title,
+                                    body = copy.body,
+                                    deepLinkType = "MATCH",
+                                    deepLinkTargetId = fixture.id,
+                                    category = "live_events",
+                                    notificationKey = scoreKey
                                 )
                                 recordSent(scoreKey)
                             }
+                            prefEditor.putString(scorePrefKey, scoreStr)
                         }
                     }
+
                     MatchStatus.FINISHED.name -> {
-                        val isRecentFinish = kickoffSec > 0L && (nowSec - kickoffSec) in 0L..TimeUnit.HOURS.toSeconds(6)
+                        val isRecentFinish = kickoffSec <= 0L || (nowSec - kickoffSec) in 0L..TimeUnit.HOURS.toSeconds(6)
                         if (isRecentFinish && (prefs.liveHalftimeFulltime || prefs.highlightsAlerts)) {
                             val ftKey = "ft:${fixture.id}"
                             if (canSend(ftKey)) {
-                                val scoreLine = if (fixture.homeScore != null && fixture.awayScore != null) {
-                                    "${fixture.homeScore} - ${fixture.awayScore}"
-                                } else {
-                                    "FT"
-                                }
+                                val copy = BeyondNotificationLocalizer.fullTimeCopy(
+                                    homeTeam = fixture.homeTeamName,
+                                    awayTeam = fixture.awayTeamName,
+                                    homeScore = fixture.homeScore,
+                                    awayScore = fixture.awayScore,
+                                    competitionName = fixture.competitionName,
+                                    language = language
+                                )
                                 BeyondFirebaseMessagingService.showNotification(
                                     context = appCtx,
-                                    title = "Full Time: ${fixture.homeTeamName} $scoreLine ${fixture.awayTeamName}",
-                                    body = "${fixture.competitionName} · Match summary & highlights ready.",
+                                    title = copy.title,
+                                    body = copy.body,
                                     deepLinkType = "MATCH",
                                     deepLinkTargetId = fixture.id,
-                                    category = "highlights"
+                                    category = "highlights",
+                                    notificationKey = ftKey
                                 )
                                 recordSent(ftKey)
+                            }
+                        }
+                    }
+
+                    MatchStatus.POSTPONED.name -> {
+                        val isRelevantWindow = fixture.dateKey == todayKey || fixture.dateKey == tomorrowKey
+                        if (isRelevantWindow && (prefs.matchReminders || prefs.liveHalftimeFulltime)) {
+                            val pstKey = "postponed:${fixture.id}"
+                            if (canSend(pstKey)) {
+                                val copy = BeyondNotificationLocalizer.postponedCopy(
+                                    homeTeam = fixture.homeTeamName,
+                                    awayTeam = fixture.awayTeamName,
+                                    competitionName = fixture.competitionName,
+                                    language = language
+                                )
+                                BeyondFirebaseMessagingService.showNotification(
+                                    context = appCtx,
+                                    title = copy.title,
+                                    body = copy.body,
+                                    deepLinkType = "MATCH",
+                                    deepLinkTargetId = fixture.id,
+                                    category = "live_events",
+                                    notificationKey = pstKey
+                                )
+                                recordSent(pstKey)
                             }
                         }
                     }
@@ -289,13 +427,37 @@ class BeyondNotificationSyncWorker(
                 sentKeys
             }
 
-            dispatchPrefs.edit()
+            prefEditor
                 .putString(KEY_DAY_DATE, todayKey)
                 .putInt(KEY_DAY_COUNT, sentToday)
                 .putStringSet(KEY_SENT_KEYS, trimmedKeys)
                 .apply()
 
             return dispatched
+        }
+
+        private suspend fun hasCachedConfirmedLineups(
+            db: LiveDatabase,
+            fixture: CachedFixtureEntity
+        ): Boolean {
+            val slug = fixture.leagueSlug?.trim()?.takeIf { it.isNotBlank() } ?: return false
+            val rawEventId = LivescoreFootballProvider.extractRawEventId(fixture.id)
+            val cached = runCatching {
+                db.footballCacheDao().getPayload("summary_${slug}_$rawEventId")
+            }.getOrNull() ?: return false
+            val payload = cached.jsonPayload
+            if (payload.isBlank()) return false
+            return runCatching {
+                val root = JSONObject(payload)
+                val rosters = root.optJSONArray("rosters") ?: return@runCatching false
+                for (i in 0 until rosters.length()) {
+                    val rosterArr = rosters.optJSONObject(i)?.optJSONArray("roster")
+                    if (rosterArr != null && rosterArr.length() >= 11) {
+                        return@runCatching true
+                    }
+                }
+                false
+            }.getOrDefault(false)
         }
 
         internal fun isFixtureRelevantForAlerts(

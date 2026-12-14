@@ -186,11 +186,14 @@ class BeyondMediaPlaybackService : Service() {
     private fun syncMediaSession(meta: ActivePlaybackMetadata, artwork: Bitmap?) {
         val session = mediaSession ?: return
         runCatching {
+            val lang = com.example.beyond.notifications.BeyondNotificationLocalizer.currentLanguage(this)
             val mdBuilder = MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, meta.title)
                 .putString(
                     MediaMetadata.METADATA_KEY_ARTIST,
-                    meta.subtitle.ifBlank { if (meta.isLive) "Live TV" else "Beyond" }
+                    meta.subtitle.ifBlank {
+                        com.example.beyond.notifications.BeyondNotificationLocalizer.playbackFallbackArtist(meta.isLive, lang)
+                    }
                 )
             if (!meta.isLive && meta.durationMs > 0L) {
                 mdBuilder.putLong(MediaMetadata.METADATA_KEY_DURATION, meta.durationMs)
@@ -245,15 +248,20 @@ class BeyondMediaPlaybackService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val lang = com.example.beyond.notifications.BeyondNotificationLocalizer.currentLanguage(this)
         val playPauseAction = Notification.Action.Builder(
             if (meta.isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
-            if (meta.isPlaying) "Pause" else "Play",
+            if (meta.isPlaying) {
+                com.example.beyond.notifications.BeyondNotificationLocalizer.playbackPauseAction(lang)
+            } else {
+                com.example.beyond.notifications.BeyondNotificationLocalizer.playbackPlayAction(lang)
+            },
             servicePendingIntent(this, ACTION_PLAY_PAUSE, 711)
         ).build()
 
         val stopAction = Notification.Action.Builder(
             android.R.drawable.ic_menu_close_clear_cancel,
-            "Stop",
+            com.example.beyond.notifications.BeyondNotificationLocalizer.playbackStopAction(lang),
             servicePendingIntent(this, ACTION_STOP, 712)
         ).build()
 
@@ -265,7 +273,11 @@ class BeyondMediaPlaybackService : Service() {
 
         builder.setSmallIcon(R.drawable.beyond_logo_icon)
             .setContentTitle(meta.title)
-            .setContentText(meta.subtitle.ifBlank { if (meta.isLive) "Live Stream" else "Now Playing" })
+            .setContentText(
+                meta.subtitle.ifBlank {
+                    com.example.beyond.notifications.BeyondNotificationLocalizer.playbackDefaultContentText(meta.isLive, lang)
+                }
+            )
             .setOngoing(meta.isPlaying)
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
@@ -352,17 +364,17 @@ class BeyondMediaPlaybackService : Service() {
         fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-                if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-                    val channel = NotificationChannel(
-                        CHANNEL_ID,
-                        "Media Playback Controls",
-                        NotificationManager.IMPORTANCE_LOW
-                    ).apply {
-                        description = "Shows playback controls while watching movies, shows, anime, or live TV"
-                        setShowBadge(false)
-                    }
-                    nm.createNotificationChannel(channel)
+                val lang = com.example.beyond.notifications.BeyondNotificationLocalizer.currentLanguage(context)
+                val spec = com.example.beyond.notifications.BeyondNotificationLocalizer.playbackChannel(lang)
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    spec.name,
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = spec.description
+                    setShowBadge(false)
                 }
+                nm.createNotificationChannel(channel)
             }
         }
 
